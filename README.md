@@ -10,7 +10,8 @@ A macOS menu bar application that detects the BPM (beats per minute) of currentl
   - Silence gating avoids false positives; keeps listening until music is present
 - **Clean Interface**: 
   - Displays an animated loader while detecting
-  - Shows the detected BPM value when found
+  - Colors the detected BPM by confidence: green (high), orange (medium), or red (low), with a text label in the tooltip
+  - Confidence colors adapt to the menu bar appearance: lighter on dark backgrounds and darker on light backgrounds
   - Configurable auto-hide for the result (Never/10s/30s/60s)
 - **Hybrid Tempo Detection**: Combines aubio beat tracking with an onset-grid check to reject common rhythmic aliases before displaying a consensus tempo
 
@@ -65,7 +66,7 @@ scheme for the Archive action.
 - Runs as a background menu bar application (LSUIElement)
 - CoreAudio device IO callback implemented in Swift via @convention(c), no Objective‑C bridging required
 - Energy-based gating prevents emitting BPM during silence/very low levels; repeated estimates must reach consensus before a BPM is displayed
-- Aubio confidence is retained for diagnostics only and does not select or reject the displayed BPM
+- Confidence measures how many recent tempo observations agree and how tightly they cluster; green is 0.75 or above, orange is 0.4 to below 0.75, and red is below 0.4. Timeout results are capped at medium confidence. These levels describe repeatability, not probabilities of accuracy (a stable half- or double-time reading can still be wrong). Aubio's raw confidence is logged for diagnostics only.
 - Unified logging via `os.Logger` under subsystem `com.enden.temponome`; categories: `app`, `ui`, `capture`, `recorder`, `detector`. Stream logs with `make log`.
 
 ## Architecture

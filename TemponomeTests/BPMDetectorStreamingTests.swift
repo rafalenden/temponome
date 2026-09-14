@@ -38,6 +38,9 @@ final class BPMDetectorStreamingTests: XCTestCase {
         XCTAssertTrue(detector.finalizeBestEffort(), "Timeout must preserve the queued result")
         wait(for: [delivered], timeout: 2)
         XCTAssertEqual(spy.count, 1)
+        XCTAssertEqual(BPMConfidence(score: spy.confidence), .high,
+                       "Repeated BPM observations should be high confidence")
+        XCTAssertLessThanOrEqual(spy.confidence, 1)
         XCTAssertEqual(detector.bufferedSampleCount, 0)
         XCTAssertFalse(detector.finalizeBestEffort())
     }
@@ -91,9 +94,11 @@ final class BPMDetectorStreamingTests: XCTestCase {
 private final class DetectorSpy: BPMDetectorDelegate {
     private let received: (BPMDetector, Int) -> Void
     private(set) var count = 0
+    private(set) var confidence: Double = 0
     init(received: @escaping (BPMDetector, Int) -> Void) { self.received = received }
-    func bpmDetector(_ detector: BPMDetector, didDetectBPM bpm: Int) {
+    func bpmDetector(_ detector: BPMDetector, didDetectBPM bpm: Int, confidence: Double) {
         count += 1
+        self.confidence = confidence
         received(detector, bpm)
     }
 }

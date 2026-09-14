@@ -81,6 +81,28 @@ final class RhythmGridEstimatorTests: XCTestCase {
 }
 
 final class TempoConsensusTests: XCTestCase {
+    func test_confidence_follows_repeatability_and_spread() throws {
+        var consensus = TempoConsensus()
+        [120.0, 120.2, 119.8, 120.1].forEach { consensus.add($0) }
+
+        let bpm = try XCTUnwrap(consensus.stableEstimate())
+        XCTAssertGreaterThan(consensus.confidence(for: bpm), 0.9)
+        XCTAssertEqual(BPMConfidence(score: consensus.confidence(for: bpm)), .high)
+    }
+
+    func test_confidence_is_low_when_observations_disagree() {
+        var consensus = TempoConsensus()
+        [90.0, 105.0, 120.0, 135.0, 150.0].forEach { consensus.add($0) }
+        XCTAssertEqual(BPMConfidence(score: consensus.confidence(for: 120)), .low)
+    }
+
+    func test_best_effort_confidence_is_medium() throws {
+        var consensus = TempoConsensus()
+        [140.8, 139.7, 140.2].forEach { consensus.add($0) }
+        let bpm = try XCTUnwrap(consensus.bestEffortEstimate())
+        XCTAssertEqual(BPMConfidence(score: consensus.confidence(for: bpm)), .medium)
+    }
+
     func test_stable_estimate_uses_repeated_tempo_instead_of_outlier() throws {
         var consensus = TempoConsensus()
 
@@ -107,6 +129,7 @@ final class TempoConsensusTests: XCTestCase {
         XCTAssertNil(consensus.stableEstimate())
         let estimate = try XCTUnwrap(consensus.bestEffortEstimate())
         XCTAssertEqual(estimate, 140.2, accuracy: 0.01)
+        XCTAssertEqual(BPMConfidence(score: consensus.confidence(for: estimate)), .medium)
     }
 
     func test_old_observations_are_discarded() throws {

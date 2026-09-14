@@ -84,6 +84,20 @@ struct TempoConsensus {
         }
     }
 
+    // Aubio's raw confidence is an internal peak ratio, not a calibrated 0...1
+    // reliability score. Rate the observed tempo's repeatability instead.
+    func confidence(for bpm: Double) -> Double {
+        guard !observations.isEmpty, bpm.isFinite, tolerance > 0 else { return 0 }
+        let matches = observations.filter { abs($0 - bpm) <= tolerance }
+        guard !matches.isEmpty else { return 0 }
+
+        let agreement = Double(matches.count) / Double(observations.count)
+        let support = min(1, Double(matches.count) / Double(max(1, stableObservationCount)))
+        let meanDeviation = matches.reduce(0.0) { $0 + abs($1 - bpm) } / Double(matches.count)
+        let precision = 1 - 0.5 * min(1, meanDeviation / tolerance)
+        return agreement * support * precision
+    }
+
     func stableEstimate() -> Double? {
         estimate(minimumMatches: stableObservationCount, minimumFraction: stableFraction)
     }
@@ -249,7 +263,7 @@ final class AubioOnsetDetector {
 }
 
 protocol BPMDetectorDelegate: AnyObject {
-    func bpmDetector(_ detector: BPMDetector, didDetectBPM bpm: Int)
+    func bpmDetector(_ detector: BPMDetector, didDetectBPM bpm: Int, confidence: Double)
 }
 
 class BPMDetector {
@@ -545,24 +559,21 @@ class BPMDetector {
         let normalizedBPM = gridEstimate.map {
             Self.normalizeTempo($0.bpm, minBPM: self.minBPM, maxBPM: self.maxBPM)
         } ?? aubioBPM
-        let normalizedConfidence = min(1.0, max(0.0, confidence))
-
         if let gridEstimate {
             Logger.detector.info("analyze: onset grid bpm=\(gridEstimate.bpm, format: .fixed(precision: 2)) score=\(gridEstimate.score, format: .fixed(precision: 2)) margin=\(gridEstimate.margin, format: .fixed(precision: 2))")
         }
 
-        let result = BeatDetectionResult(bpm: normalizedBPM, confidence: normalizedConfidence)
         guard localRMS >= self.silenceRmsThreshold else {
             Logger.detector.debug("analyze: ignoring tempo while signal is below the RMS threshold")
             return
         }
 
-        self.tempoConsensus.add(result.bpm)
+        self.tempoConsensus.add(normalizedBPM)
         if let stableBPM = self.tempoConsensus.stableEstimate() {
             Logger.detector.info("analyze: stable bpm=\(stableBPM, format: .fixed(precision: 2)) from \(self.tempoConsensus.observations.count) observations")
             self.finish(with: stableBPM)
         } else {
-            Logger.detector.debug("analyze: candidate bpm=\(result.bpm, format: .fixed(precision: 2)); waiting for consensus (\(self.tempoConsensus.observations.count) observations)")
+            Logger.detector.debug("analyze: candidate bpm=\(normalizedBPM, format: .fixed(precision: 2)); waiting for consensus (\(self.tempoConsensus.observations.count) observations)")
         }
     }
 
@@ -618,8 +629,11 @@ class BPMDetector {
     }
 
     // Called on inputQueue; delivery is on main, after releasing the analysis queue.
-    private func finish(with bpm: Double) {
+    private func finish(with bpm: Double, bestEffort: Bool = false) {
         let completedGeneration = generation
+        // Timeout results have fewer agreeing observations, so never show high confidence.
+        let confidence = min(tempoConsensus.confidence(for: bpm), bestEffort ? 0.74 : 1)
+        Logger.detector.info("finish: bpm=\(bpm, format: .fixed(precision: 2)) confidence=\(confidence, format: .fixed(precision: 2)) bestEffort=\(bestEffort)")
         isAcceptingInput = false
         clearState()
         hasPendingResult = true
@@ -630,7 +644,7 @@ class BPMDetector {
                       self.hasPendingResult = false
                       return true
                   }) else { return }
-            self.delegate?.bpmDetector(self, didDetectBPM: Int(bpm.rounded()))
+            self.delegate?.bpmDetector(self, didDetectBPM: Int(bpm.rounded()), confidence: confidence)
         }
     }
 
@@ -641,7 +655,7 @@ class BPMDetector {
             guard isAcceptingInput,
                   let bpm = tempoConsensus.bestEffortEstimate(),
                   emaRMS >= silenceRmsThreshold || everHadSignal else { return false }
-            finish(with: bpm)
+            finish(with: bpm, bestEffort: true)
             return true
         }
     }

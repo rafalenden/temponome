@@ -5,7 +5,53 @@ import OSLog
 enum AppState {
     case idle
     case detecting
-    case displaying(bpm: Int)
+    case displaying(bpm: Int, confidence: BPMConfidence)
+}
+
+enum BPMConfidence {
+    case low, medium, high
+
+    init(score: Double) {
+        switch score {
+        case 0.75...1: self = .high
+        case 0.4..<0.75: self = .medium
+        default: self = .low
+        }
+    }
+
+    var color: NSColor {
+        // Resolve against the menu bar's drawing appearance, which can differ
+        // from the app's theme. Dynamic colors also follow appearance changes.
+        NSColor(name: nil) { appearance in
+            let match = appearance.bestMatch(from: [.aqua, .darkAqua, .vibrantLight, .vibrantDark])
+            let isDark = match == .darkAqua || match == .vibrantDark
+
+            // Pale colors on dark backgrounds; deeper colors on light backgrounds
+            // keep the small BPM digits legible while preserving each confidence hue.
+            switch (self, isDark) {
+            case (.low, true):
+                return NSColor(srgbRed: 1.00, green: 0.60, blue: 0.60, alpha: 1)
+            case (.medium, true):
+                return NSColor(srgbRed: 1.00, green: 0.82, blue: 0.50, alpha: 1)
+            case (.high, true):
+                return NSColor(srgbRed: 0.55, green: 0.90, blue: 0.68, alpha: 1)
+            case (.low, false):
+                return NSColor(srgbRed: 0.66, green: 0.09, blue: 0.14, alpha: 1)
+            case (.medium, false):
+                return NSColor(srgbRed: 0.53, green: 0.33, blue: 0.00, alpha: 1)
+            case (.high, false):
+                return NSColor(srgbRed: 0.03, green: 0.42, blue: 0.22, alpha: 1)
+            }
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .low: return "Low confidence"
+        case .medium: return "Medium confidence"
+        case .high: return "High confidence"
+        }
+    }
 }
 
 class StatusBarController: NSObject {
@@ -182,22 +228,25 @@ class StatusBarController: NSObject {
                 let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
                 button.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "Temponome")?.withSymbolConfiguration(config)
                 button.toolTip = "Temponome - Click to detect BPM"
+                button.setAccessibilityLabel("Temponome - Click to detect BPM")
             case .detecting:
                 self.statusItem?.length = self.fixedIconWidth
                 button.attributedTitle = NSAttributedString()
                 self.animateDetecting()
                 button.toolTip = "Temponome - Detecting BPM... Click to stop"
-            case .displaying(let bpm):
+                button.setAccessibilityLabel("Temponome - Detecting BPM")
+            case .displaying(let bpm, let confidence):
                 self.statusItem?.length = NSStatusItem.variableLength
                 button.image = nil
                 button.title = ""
-                button.attributedTitle = self.createBPMAttributedString(bpm: bpm)
-                button.toolTip = "Temponome - Current BPM: \(bpm) - Click to detect again"
+                button.attributedTitle = self.createBPMAttributedString(bpm: bpm, confidence: confidence)
+                button.toolTip = "Temponome - Current BPM: \(bpm) - \(confidence.label) - Click to detect again"
+                button.setAccessibilityLabel("Temponome - \(bpm) BPM - \(confidence.label)")
             }
         }
     }
 
-    private func createBPMAttributedString(bpm: Int) -> NSAttributedString {
+    private func createBPMAttributedString(bpm: Int, confidence: BPMConfidence) -> NSAttributedString {
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.alignment = .center
         paragraphStyle.lineHeightMultiple = 0.55
@@ -211,7 +260,7 @@ class StatusBarController: NSObject {
 
         let valueAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: NSColor.labelColor,
+            .foregroundColor: confidence.color,
             .paragraphStyle: paragraphStyle,
             .baselineOffset: -4
         ]
@@ -292,13 +341,13 @@ extension StatusBarController: AudioCaptureDelegate {
 }
 
 extension StatusBarController: BPMDetectorDelegate {
-    func bpmDetector(_ detector: BPMDetector, didDetectBPM bpm: Int) {
+    func bpmDetector(_ detector: BPMDetector, didDetectBPM bpm: Int, confidence: Double) {
         dispatchPrecondition(condition: .onQueue(.main))
         guard detector === bpmDetector, case .detecting = state else { return }
         Logger.ui.info("bpmDetectorDidDetectBPM: bpm=\(bpm, privacy: .public)")
         audioCapture?.stopCapture()
         detectionTimeoutItem?.cancel()
-        state = .displaying(bpm: bpm)
+        state = .displaying(bpm: bpm, confidence: BPMConfidence(score: confidence))
 
         // Schedule optional auto-hide based on preference
         displayHideItem?.cancel()
