@@ -1,0 +1,654 @@
+import Foundation
+import AVFoundation
+import Accelerate
+import OSLog
+import aubio
+
+struct BeatDetectionResult: Equatable {
+    let bpm: Double
+    let confidence: Double
+}
+
+struct RhythmGridEstimate: Equatable {
+    let bpm: Double
+    let score: Double
+    let margin: Double
+}
+
+enum RhythmGridEstimator {
+    static func estimate(onsetTimes: [Double],
+                         minBPM: Double = 60,
+                         maxBPM: Double = 200) -> RhythmGridEstimate? {
+        guard onsetTimes.count >= 8 else { return nil }
+
+        var differences: [Double] = []
+        for firstIndex in 0..<(onsetTimes.count - 1) {
+            for secondIndex in (firstIndex + 1)..<onsetTimes.count {
+                let difference = onsetTimes[secondIndex] - onsetTimes[firstIndex]
+                if difference > 2.5 { break }
+                if difference >= 0.08 {
+                    differences.append(difference)
+                }
+            }
+        }
+        guard differences.count >= 20 else { return nil }
+
+        let candidates = stride(from: minBPM, through: maxBPM, by: 0.25).map { bpm -> (bpm: Double, score: Double) in
+            // Scoring pairwise distances against a sixteenth-note grid avoids
+            // needing to know the downbeat and exposes 2:3 tempo aliases.
+            let sixteenthDuration = 60 / bpm / 4
+            let score = differences.reduce(0.0) { total, difference in
+                let gridUnits = difference / sixteenthDuration
+                let fractionalError = abs(gridUnits - gridUnits.rounded())
+                return total + exp(-0.5 * pow(fractionalError / 0.08, 2))
+            } / Double(differences.count)
+            return (bpm, score)
+        }.sorted { $0.score > $1.score }
+
+        guard let best = candidates.first,
+              let runnerUp = candidates.first(where: { abs($0.bpm - best.bpm) > 2 }),
+              best.score >= 0.7 else {
+            return nil
+        }
+
+        let margin = best.score - runnerUp.score
+        guard margin >= 0.12 else { return nil }
+        return RhythmGridEstimate(bpm: best.bpm, score: best.score, margin: margin)
+    }
+}
+
+struct TempoConsensus {
+    private(set) var observations: [Double] = []
+
+    let tolerance: Double
+    let maximumObservations: Int
+    let stableObservationCount: Int
+    let stableFraction: Double
+
+    init(tolerance: Double = 1.5,
+         maximumObservations: Int = 8,
+         stableObservationCount: Int = 4,
+         stableFraction: Double = 0.6) {
+        self.tolerance = tolerance
+        self.maximumObservations = maximumObservations
+        self.stableObservationCount = stableObservationCount
+        self.stableFraction = stableFraction
+    }
+
+    mutating func add(_ bpm: Double) {
+        guard bpm.isFinite, bpm > 0 else { return }
+
+        observations.append(bpm)
+        if observations.count > maximumObservations {
+            observations.removeFirst(observations.count - maximumObservations)
+        }
+    }
+
+    func stableEstimate() -> Double? {
+        estimate(minimumMatches: stableObservationCount, minimumFraction: stableFraction)
+    }
+
+    func bestEffortEstimate() -> Double? {
+        estimate(minimumMatches: 3, minimumFraction: 0.5)
+    }
+
+    private func estimate(minimumMatches: Int, minimumFraction: Double) -> Double? {
+        guard observations.count >= minimumMatches else { return nil }
+
+        let clusters = observations.map { center in
+            observations.filter { abs($0 - center) <= tolerance }
+        }
+        guard let cluster = clusters.max(by: { lhs, rhs in
+            if lhs.count == rhs.count {
+                return spread(of: lhs) > spread(of: rhs)
+            }
+            return lhs.count < rhs.count
+        }),
+        cluster.count >= minimumMatches,
+        Double(cluster.count) / Double(observations.count) >= minimumFraction else {
+            return nil
+        }
+
+        let sorted = cluster.sorted()
+        let middle = sorted.count / 2
+        if sorted.count.isMultiple(of: 2) {
+            return (sorted[middle - 1] + sorted[middle]) / 2
+        }
+        return sorted[middle]
+    }
+
+    private func spread(of values: [Double]) -> Double {
+        guard let minimum = values.min(), let maximum = values.max() else { return .infinity }
+        return maximum - minimum
+    }
+}
+
+enum BeatDetectionError: Error {
+    case notEnoughData
+    case failedToCreateTempo
+}
+
+final class AubioTempoDetector {
+    private var tempo: OpaquePointer?
+    private var inputBuffer: UnsafeMutablePointer<fvec_t>?
+    private var outputBuffer: UnsafeMutablePointer<fvec_t>?
+
+    private let bufferSize: UInt32
+    private let hopSize: UInt32
+    private let sampleRate: UInt32
+
+    init(sampleRate: UInt32, bufferSize: UInt32 = 2048, hopSize: UInt32 = 64, silenceThreshold: Float = -40) {
+        self.sampleRate = sampleRate
+        self.bufferSize = bufferSize
+        self.hopSize = hopSize
+
+        tempo = new_aubio_tempo("default", bufferSize, hopSize, sampleRate)
+        if let tempo = tempo {
+            aubio_tempo_set_silence(tempo, silenceThreshold)
+        }
+
+        inputBuffer = new_fvec(hopSize)
+        outputBuffer = new_fvec(2)
+    }
+
+    deinit {
+        if let tempo = tempo {
+            del_aubio_tempo(tempo)
+        }
+        if let inputBuffer = inputBuffer {
+            del_fvec(inputBuffer)
+        }
+        if let outputBuffer = outputBuffer {
+            del_fvec(outputBuffer)
+        }
+    }
+
+    func process(samples: [Float]) -> Bool {
+        guard let tempo = tempo,
+              let inputBuffer = inputBuffer,
+              let outputBuffer = outputBuffer else {
+            return false
+        }
+
+        let count = min(Int(hopSize), samples.count)
+        for i in 0..<count {
+            fvec_set_sample(inputBuffer, samples[i], UInt32(i))
+        }
+        for i in count..<Int(hopSize) {
+            fvec_set_sample(inputBuffer, 0, UInt32(i))
+        }
+
+        aubio_tempo_do(tempo, inputBuffer, outputBuffer)
+
+        let beatDetected = fvec_get_sample(outputBuffer, 0) != 0
+        return beatDetected
+    }
+
+    func getBPM() -> Float {
+        guard let tempo = tempo else { return 0 }
+        return aubio_tempo_get_bpm(tempo)
+    }
+
+    func getConfidence() -> Float {
+        guard let tempo = tempo else { return 0 }
+        return aubio_tempo_get_confidence(tempo)
+    }
+
+    func getPeriod() -> Float {
+        guard let tempo = tempo else { return 0 }
+        return aubio_tempo_get_period(tempo)
+    }
+
+    var hopSizeValue: UInt32 { hopSize }
+}
+
+final class AubioOnsetDetector {
+    private var onset: OpaquePointer?
+    private var inputBuffer: UnsafeMutablePointer<fvec_t>?
+    private var outputBuffer: UnsafeMutablePointer<fvec_t>?
+
+    private let hopSize: UInt32
+
+    init(sampleRate: UInt32,
+         bufferSize: UInt32 = 2048,
+         hopSize: UInt32 = 256,
+         silenceThreshold: Float = -40) {
+        self.hopSize = hopSize
+
+        onset = new_aubio_onset("default", bufferSize, hopSize, sampleRate)
+        if let onset {
+            aubio_onset_set_silence(onset, silenceThreshold)
+        }
+        inputBuffer = new_fvec(hopSize)
+        outputBuffer = new_fvec(1)
+    }
+
+    deinit {
+        if let onset { del_aubio_onset(onset) }
+        if let inputBuffer { del_fvec(inputBuffer) }
+        if let outputBuffer { del_fvec(outputBuffer) }
+    }
+
+    func process(samples: ArraySlice<Float>) -> Double? {
+        guard let onset, let inputBuffer, let outputBuffer else { return nil }
+
+        let count = min(Int(hopSize), samples.count)
+        for (index, sample) in samples.prefix(count).enumerated() {
+            fvec_set_sample(inputBuffer, sample, UInt32(index))
+        }
+        for index in count..<Int(hopSize) {
+            fvec_set_sample(inputBuffer, 0, UInt32(index))
+        }
+
+        aubio_onset_do(onset, inputBuffer, outputBuffer)
+        guard fvec_get_sample(outputBuffer, 0) != 0 else { return nil }
+        return Double(aubio_onset_get_last_s(onset))
+    }
+
+    var hopSizeValue: UInt32 { hopSize }
+}
+
+protocol BPMDetectorDelegate: AnyObject {
+    func bpmDetector(_ detector: BPMDetector, didDetectBPM bpm: Int)
+}
+
+class BPMDetector {
+    weak var delegate: BPMDetectorDelegate?
+
+    private let minBPM: Double = 60
+    private let maxBPM: Double = 200
+    private let minAnalysisSeconds: Double = 3.0
+    private let maxBufferedSeconds: Double = 12.0
+
+    private var aubioDetector: AubioTempoDetector?
+    private var onsetDetector: AubioOnsetDetector?
+    private var onsetTimes: [Double] = []
+    private var onsetSampleBuffer: [Float] = []
+    private var audioBuffer: [Float] = []
+    private var startAt: Date?
+    private let inputQueue = DispatchQueue(label: "temponome.detector.input", qos: .userInitiated)
+    private var lastAnalysisAt: Date?
+    private var tempoConsensus = TempoConsensus()
+    private var beatDetectedSinceLastAnalysis = false
+    private var currentSampleRate: Double = 48000
+
+    // Silence/energy gating
+    private let silenceRmsThreshold: Float = 0.005
+    private var emaRMS: Float = 0
+    private var everHadSignal = false
+    private var signalPresent: Bool = false
+    private var signalBecamePresentAt: Date?
+    private let presentOnRmsThreshold: Float = 0.003
+    private let presentOffRmsThreshold: Float = 0.0015
+    private let minPresentDurationForReset: TimeInterval = 0.6
+    private let minResetInterval: TimeInterval = 6.0
+    private var lastResetAt: Date?
+
+    // Every mutable analysis field, including aubio's C objects, belongs to inputQueue.
+    private var generation = UUID()
+    private var isAcceptingInput = true
+    private var hasPendingResult = false
+    private let now: () -> Date
+    private var tempoSampleBuffer: [Float] = []
+
+    init(now: @escaping () -> Date = Date.init) {
+        self.now = now
+    }
+
+    var bufferedSampleCount: Int { inputQueue.sync { audioBuffer.count } }
+
+    static func analyze(samples: [Float],
+                        sampleRate: Double,
+                        minBPM: Double = 60,
+                        maxBPM: Double = 200) throws -> BeatDetectionResult {
+        let minSamples = Int(sampleRate * 1.5)
+        guard samples.count >= minSamples else {
+            throw BeatDetectionError.notEnoughData
+        }
+
+        let bufferSize: UInt32 = 2048
+        let hopSize: UInt32 = 64
+
+        let detector = AubioTempoDetector(
+            sampleRate: UInt32(sampleRate),
+            bufferSize: bufferSize,
+            hopSize: hopSize,
+            silenceThreshold: -40
+        )
+        let onsetDetector = AubioOnsetDetector(
+            sampleRate: UInt32(sampleRate),
+            silenceThreshold: -40
+        )
+        var onsetTimes: [Double] = []
+
+        var offset = 0
+        while offset + Int(hopSize) <= samples.count {
+            let chunk = Array(samples[offset..<(offset + Int(hopSize))])
+            _ = detector.process(samples: chunk)
+            offset += Int(hopSize)
+        }
+
+        if offset < samples.count {
+            var lastChunk = Array(samples[offset...])
+            while lastChunk.count < Int(hopSize) {
+                lastChunk.append(0)
+            }
+            _ = detector.process(samples: lastChunk)
+        }
+
+        let onsetHopSize = Int(onsetDetector.hopSizeValue)
+        for onsetOffset in stride(from: 0, to: samples.count, by: onsetHopSize) {
+            let end = min(onsetOffset + onsetHopSize, samples.count)
+            if let onsetTime = onsetDetector.process(samples: samples[onsetOffset..<end]) {
+                onsetTimes.append(onsetTime)
+            }
+        }
+
+        let bpm = Double(detector.getBPM())
+        let confidence = Double(detector.getConfidence())
+        let gridEstimate = RhythmGridEstimator.estimate(
+            onsetTimes: onsetTimes,
+            minBPM: minBPM,
+            maxBPM: maxBPM
+        )
+
+        guard bpm > 0 || gridEstimate != nil else {
+            return BeatDetectionResult(bpm: minBPM, confidence: 0)
+        }
+
+        let aubioBPM = bpm > 0
+            ? normalizeTempo(bpm, minBPM: minBPM, maxBPM: maxBPM)
+            : minBPM
+        let normalizedBPM = gridEstimate.map {
+            normalizeTempo($0.bpm, minBPM: minBPM, maxBPM: maxBPM)
+        } ?? aubioBPM
+        let normalizedConfidence = min(1.0, max(0.0, confidence))
+
+        return BeatDetectionResult(bpm: normalizedBPM, confidence: normalizedConfidence)
+    }
+
+    func processAudioBuffer(_ buffer: AVAudioPCMBuffer) {
+        // Synchronous handoff provides backpressure to the non-realtime capture queue.
+        inputQueue.sync {
+            guard self.isAcceptingInput, let channelData = buffer.floatChannelData else { return }
+            let frameCount = Int(buffer.frameLength)
+            let sampleRate = buffer.format.sampleRate
+            let mono = Array(UnsafeBufferPointer(start: channelData[0], count: frameCount))
+
+            if self.startAt != nil && self.currentSampleRate != sampleRate {
+                self.clearState()
+            }
+            if self.startAt == nil {
+                self.startAt = self.now()
+                self.currentSampleRate = sampleRate
+                // Initialize aubio detector with correct sample rate
+                self.aubioDetector = AubioTempoDetector(
+                    sampleRate: UInt32(sampleRate),
+                    bufferSize: 2048,
+                    hopSize: 64,
+                    silenceThreshold: -40
+                )
+                self.onsetDetector = AubioOnsetDetector(
+                    sampleRate: UInt32(sampleRate),
+                    silenceThreshold: -40
+                )
+                Logger.detector.debug("first buffer received, initialized aubio tempo and onset detectors")
+            }
+
+            // Update EMA RMS to track signal presence
+            if frameCount > 0 {
+                var ms: Float = 0
+                vDSP_measqv(mono, 1, &ms, vDSP_Length(frameCount))
+                let rms = sqrt(ms)
+                let alpha: Float = 0.08
+                self.emaRMS = alpha * rms + (1 - alpha) * self.emaRMS
+
+                // Hysteresis: determine present/absent with separate thresholds
+                if self.signalPresent {
+                    if self.emaRMS < self.presentOffRmsThreshold {
+                        self.signalPresent = false
+                        self.signalBecamePresentAt = nil
+                    }
+                } else {
+                    if self.emaRMS >= self.presentOnRmsThreshold {
+                        if self.signalBecamePresentAt == nil {
+                            self.signalBecamePresentAt = self.now()
+                        }
+                        if let since = self.signalBecamePresentAt, self.now().timeIntervalSince(since) >= self.minPresentDurationForReset {
+                            self.signalPresent = true
+                            self.everHadSignal = true
+                            let now = self.now()
+                            if let last = self.lastResetAt, now.timeIntervalSince(last) < self.minResetInterval {
+                                Logger.detector.debug("signal rising edge within cooldown; not resetting")
+                            } else {
+                                self.audioBuffer.removeAll(keepingCapacity: true)
+                                self.startAt = self.now()
+                                self.tempoConsensus = TempoConsensus()
+                                self.beatDetectedSinceLastAnalysis = false
+                                self.onsetTimes.removeAll(keepingCapacity: true)
+                                self.onsetSampleBuffer.removeAll(keepingCapacity: true)
+                                self.tempoSampleBuffer.removeAll(keepingCapacity: true)
+                                self.lastResetAt = now
+                                // Recreate aubio detector on reset
+                                self.aubioDetector = AubioTempoDetector(
+                                    sampleRate: UInt32(sampleRate),
+                                    bufferSize: 2048,
+                                    hopSize: 64,
+                                    silenceThreshold: -40
+                                )
+                                self.onsetDetector = AubioOnsetDetector(
+                                    sampleRate: UInt32(sampleRate),
+                                    silenceThreshold: -40
+                                )
+                                Logger.detector.notice("signal detected – resetting buffer and aubio detector")
+                            }
+                        }
+                    } else {
+                        self.signalBecamePresentAt = nil
+                    }
+                }
+            }
+
+            // Append to buffer for analysis
+            let maxCount = Int(sampleRate * self.maxBufferedSeconds)
+            if mono.count >= maxCount {
+                self.audioBuffer = Array(mono.suffix(maxCount))
+            } else {
+                let excess = self.audioBuffer.count + mono.count - maxCount
+                if excess > 0 { self.audioBuffer.removeFirst(excess) }
+                self.audioBuffer.append(contentsOf: mono)
+            }
+
+            // Feed audio to aubio detector in real-time
+            if let detector = self.aubioDetector {
+                let hopSize = Int(detector.hopSizeValue)
+                self.tempoSampleBuffer.append(contentsOf: mono)
+                var offset = 0
+                while offset + hopSize <= self.tempoSampleBuffer.count {
+                    let chunk = Array(self.tempoSampleBuffer[offset..<(offset + hopSize)])
+                    if detector.process(samples: chunk) {
+                        self.beatDetectedSinceLastAnalysis = true
+                    }
+                    offset += hopSize
+                }
+                self.tempoSampleBuffer.removeFirst(offset)
+            }
+
+            if let onsetDetector = self.onsetDetector {
+                let hopSize = Int(onsetDetector.hopSizeValue)
+                self.onsetSampleBuffer.append(contentsOf: mono)
+                while self.onsetSampleBuffer.count >= hopSize {
+                    if let onsetTime = onsetDetector.process(samples: self.onsetSampleBuffer[0..<hopSize]) {
+                        self.onsetTimes.append(onsetTime)
+                        let cutoff = onsetTime - self.maxBufferedSeconds
+                        self.onsetTimes.removeAll { $0 < cutoff }
+                    }
+                    self.onsetSampleBuffer.removeFirst(hopSize)
+                }
+            }
+
+            // Try analysis when enough time passed
+            if let startAt = self.startAt, self.now().timeIntervalSince(startAt) >= self.minAnalysisSeconds {
+                let now = self.now()
+                if let last = self.lastAnalysisAt, now.timeIntervalSince(last) < 0.4 { return }
+                self.lastAnalysisAt = now
+                self.analyzeIfPossible(sampleRate: sampleRate)
+            }
+        }
+    }
+
+    private func analyzeIfPossible(sampleRate: Double) {
+        let minCount = Int(sampleRate * minAnalysisSeconds)
+        guard audioBuffer.count >= minCount else { return }
+
+        guard beatDetectedSinceLastAnalysis else {
+            Logger.detector.debug("analyze: waiting for a new beat observation")
+            return
+        }
+        beatDetectedSinceLastAnalysis = false
+
+        // Compute local RMS over the last ~2s to gate emissions
+        let gateSeconds: Double = 2.0
+        let gateCount = min(audioBuffer.count, Int(sampleRate * gateSeconds))
+        let gateSlice = audioBuffer.suffix(gateCount)
+        var localMS: Float = 0
+        if gateCount > 0 {
+            gateSlice.withUnsafeBufferPointer { ptr in
+                vDSP_measqv(ptr.baseAddress!, 1, &localMS, vDSP_Length(gateCount))
+            }
+        }
+        let localRMS = sqrt(localMS)
+
+        // Get BPM from aubio detector
+        guard let detector = aubioDetector else { return }
+        let onsetSnapshot = onsetTimes
+
+        let bpm = Double(detector.getBPM())
+        let confidence = Double(detector.getConfidence())
+
+        Logger.detector.info("analyze: aubio bpm=\(bpm, format: .fixed(precision: 2)) conf=\(confidence, format: .fixed(precision: 2))")
+
+        let gridEstimate = RhythmGridEstimator.estimate(
+            onsetTimes: onsetSnapshot,
+            minBPM: self.minBPM,
+            maxBPM: self.maxBPM
+        )
+
+        guard bpm > 0 || gridEstimate != nil else {
+            Logger.detector.debug("analyze: no tempo detected yet")
+            return
+        }
+
+        let aubioBPM = bpm > 0
+            ? Self.normalizeTempo(bpm, minBPM: self.minBPM, maxBPM: self.maxBPM)
+            : self.minBPM
+        let normalizedBPM = gridEstimate.map {
+            Self.normalizeTempo($0.bpm, minBPM: self.minBPM, maxBPM: self.maxBPM)
+        } ?? aubioBPM
+        let normalizedConfidence = min(1.0, max(0.0, confidence))
+
+        if let gridEstimate {
+            Logger.detector.info("analyze: onset grid bpm=\(gridEstimate.bpm, format: .fixed(precision: 2)) score=\(gridEstimate.score, format: .fixed(precision: 2)) margin=\(gridEstimate.margin, format: .fixed(precision: 2))")
+        }
+
+        let result = BeatDetectionResult(bpm: normalizedBPM, confidence: normalizedConfidence)
+        guard localRMS >= self.silenceRmsThreshold else {
+            Logger.detector.debug("analyze: ignoring tempo while signal is below the RMS threshold")
+            return
+        }
+
+        self.tempoConsensus.add(result.bpm)
+        if let stableBPM = self.tempoConsensus.stableEstimate() {
+            Logger.detector.info("analyze: stable bpm=\(stableBPM, format: .fixed(precision: 2)) from \(self.tempoConsensus.observations.count) observations")
+            self.finish(with: stableBPM)
+        } else {
+            Logger.detector.debug("analyze: candidate bpm=\(result.bpm, format: .fixed(precision: 2)); waiting for consensus (\(self.tempoConsensus.observations.count) observations)")
+        }
+    }
+
+    private static func normalizeTempo(_ bpm: Double, minBPM: Double, maxBPM: Double) -> Double {
+        if bpm.isNaN || bpm.isInfinite { return minBPM }
+        var t = bpm
+        while t < minBPM { t *= 2 }
+        while t > maxBPM { t /= 2 }
+        let mid = (minBPM + maxBPM) * 0.5
+        let down = t / 2
+        let up = t * 2
+        let dDist = abs(down - mid)
+        let tDist = abs(t - mid)
+        let uDist = abs(up - mid)
+        if down >= minBPM && dDist < tDist { return down }
+        if up <= maxBPM && uDist < tDist { return up }
+        let nearest = t.rounded()
+        if abs(t - nearest) < 0.2 {
+            return nearest
+        }
+        let biasedRounded = (t - 0.5).rounded()
+        if abs(t - biasedRounded) < 0.7 {
+            return biasedRounded
+        }
+        return t
+    }
+
+    func reset() {
+        inputQueue.sync {
+            generation = UUID()
+            isAcceptingInput = false
+            hasPendingResult = false
+            clearState()
+        }
+    }
+
+    private func clearState() {
+        audioBuffer.removeAll()
+        startAt = nil
+        lastAnalysisAt = nil
+        tempoConsensus = TempoConsensus()
+        beatDetectedSinceLastAnalysis = false
+        aubioDetector = nil
+        onsetDetector = nil
+        onsetTimes.removeAll()
+        onsetSampleBuffer.removeAll()
+        tempoSampleBuffer.removeAll()
+        emaRMS = 0
+        everHadSignal = false
+        signalPresent = false
+        signalBecamePresentAt = nil
+        lastResetAt = nil
+    }
+
+    // Called on inputQueue; delivery is on main, after releasing the analysis queue.
+    private func finish(with bpm: Double) {
+        let completedGeneration = generation
+        isAcceptingInput = false
+        clearState()
+        hasPendingResult = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.inputQueue.sync(execute: {
+                      guard self.generation == completedGeneration else { return false }
+                      self.hasPendingResult = false
+                      return true
+                  }) else { return }
+            self.delegate?.bpmDetector(self, didDetectBPM: Int(bpm.rounded()))
+        }
+    }
+
+    func finalizeBestEffort() -> Bool {
+        inputQueue.sync {
+            // A timeout must not cancel a stable result already waiting on main.
+            if hasPendingResult { return true }
+            guard isAcceptingInput,
+                  let bpm = tempoConsensus.bestEffortEstimate(),
+                  emaRMS >= silenceRmsThreshold || everHadSignal else { return false }
+            finish(with: bpm)
+            return true
+        }
+    }
+
+    func shouldContinueListeningOnTimeout() -> Bool {
+        inputQueue.sync {
+            isAcceptingInput && (!everHadSignal || tempoConsensus.bestEffortEstimate() == nil)
+        }
+    }
+}
