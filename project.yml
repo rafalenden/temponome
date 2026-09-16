@@ -62,7 +62,7 @@ targets:
     info:
       path: Temponome/Info.plist
       properties:
-        CFBundleShortVersionString: "1.1.0"
+        CFBundleShortVersionString: "1.1.1"
         CFBundleVersion: "1"
         LSUIElement: YES
         LSApplicationCategoryType: public.app-category.music

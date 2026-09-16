@@ -6,8 +6,9 @@ A macOS menu bar application that detects the BPM (beats per minute) of currentl
 
 - **Menu Bar Integration**: Lives in your status bar for easy access
 - **Real-time BPM Detection**: Analyzes system audio to detect tempo
-  - Typical detection completes in ~5–8 seconds after several tempo estimates agree
+  - Typical detection completes in ~5–8 seconds after several tempo estimates agree and the audio's rhythm supports them
   - Silence gating avoids false positives; keeps listening until music is present
+  - Intros or breakdowns without a clear beat keep the app listening (up to ~20 s) instead of showing a guess
 - **Clean Interface**: 
   - Displays an animated loader while detecting
   - Colors the detected BPM by confidence: green (high), orange (medium), or red (low), with a text label in the tooltip
@@ -66,7 +67,7 @@ scheme for the Archive action.
 - Runs as a background menu bar application (LSUIElement)
 - CoreAudio device IO callback implemented in Swift via @convention(c), no Objective‑C bridging required
 - Energy-based gating prevents emitting BPM during silence/very low levels; repeated estimates must reach consensus before a BPM is displayed
-- Confidence measures how many recent tempo observations agree and how tightly they cluster; green is 0.75 or above, orange is 0.4 to below 0.75, and red is below 0.4. Timeout results are capped at medium confidence. These levels describe repeatability, not probabilities of accuracy (a stable half- or double-time reading can still be wrong). Aubio's raw confidence is logged for diagnostics only.
+- Confidence combines two factors: how many recent tempo observations agree and how tightly they cluster (repeatability), and how strongly the buffered audio's energy envelope actually repeats at the reported beat or two-beat period (rhythmic support). Green is 0.75 or above, orange is 0.4 to below 0.75, and red is below 0.4. Timeout results are capped at medium confidence. A stable tempo is only displayed early once the audio corroborates it; otherwise the detector keeps listening for up to ~20 s and then shows the best candidate with low confidence. Aubio's beat tracker keeps reporting a period even for audio with no beat, and re-reading it looks like agreement, which is why repeatability alone is not enough. A half- or double-time reading can still be wrong. Aubio's raw confidence is logged for diagnostics only.
 - Unified logging via `os.Logger` under subsystem `com.enden.temponome`; categories: `app`, `ui`, `capture`, `recorder`, `detector`. Stream logs with `make log`.
 
 ## Architecture

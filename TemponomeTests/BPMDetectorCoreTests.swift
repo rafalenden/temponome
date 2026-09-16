@@ -80,6 +80,53 @@ final class RhythmGridEstimatorTests: XCTestCase {
     }
 }
 
+final class TempoPeriodicityTests: XCTestCase {
+    private let sr = 48000.0
+
+    func test_click_track_is_strongly_periodic_at_its_tempo_and_octaves() {
+        let samples = Synth.clickTrack(bpm: 120, seconds: 8, sampleRate: sr, noise: 0.05)
+
+        XCTAssertGreaterThan(TempoPeriodicity.strength(samples: samples, sampleRate: sr, bpm: 120), 0.6)
+        XCTAssertGreaterThan(TempoPeriodicity.strength(samples: samples, sampleRate: sr, bpm: 60), 0.6)
+        XCTAssertGreaterThan(TempoPeriodicity.strength(samples: samples, sampleRate: sr, bpm: 240), 0.6)
+        XCTAssertEqual(TempoPeriodicity.quality(strength: TempoPeriodicity.strength(samples: samples, sampleRate: sr, bpm: 120)), 1)
+    }
+
+    func test_click_track_is_not_periodic_at_unrelated_tempos() {
+        let samples = Synth.clickTrack(bpm: 120, seconds: 8, sampleRate: sr)
+
+        for bpm in [99.0, 180.0, 90.0, 137.0] {
+            let strength = TempoPeriodicity.strength(samples: samples, sampleRate: sr, bpm: bpm)
+            XCTAssertLessThan(strength, TempoPeriodicity.corroborationThreshold, "120 BPM clicks should not support \(bpm) BPM")
+        }
+    }
+
+    func test_irregular_clicks_do_not_support_any_tempo() {
+        let samples = Synth.irregularClicks(seconds: 12, sampleRate: sr)
+
+        for bpm in stride(from: 60.0, through: 200.0, by: 7.0) {
+            let strength = TempoPeriodicity.strength(samples: samples, sampleRate: sr, bpm: bpm)
+            XCTAssertLessThan(strength, TempoPeriodicity.corroborationThreshold, "Arhythmic clicks should not support \(bpm) BPM")
+            XCTAssertLessThan(TempoPeriodicity.quality(strength: strength), 0.4)
+        }
+    }
+
+    func test_silence_and_too_short_input_score_zero() {
+        XCTAssertEqual(TempoPeriodicity.strength(samples: [Float](repeating: 0, count: Int(sr) * 4), sampleRate: sr, bpm: 120), 0)
+        XCTAssertEqual(TempoPeriodicity.strength(samples: Synth.clickTrack(bpm: 120, seconds: 0.5, sampleRate: sr), sampleRate: sr, bpm: 120), 0)
+        XCTAssertEqual(TempoPeriodicity.strength(samples: [], sampleRate: sr, bpm: 120), 0)
+        XCTAssertEqual(TempoPeriodicity.strength(samples: Synth.clickTrack(bpm: 120, seconds: 4, sampleRate: sr), sampleRate: sr, bpm: .nan), 0)
+    }
+
+    func test_quality_ramps_between_noise_floor_and_clear_groove() {
+        XCTAssertEqual(TempoPeriodicity.quality(strength: 0.05), 0)
+        XCTAssertEqual(TempoPeriodicity.quality(strength: 0.15), 0)
+        XCTAssertEqual(TempoPeriodicity.quality(strength: 0.3), 0.5, accuracy: 0.001)
+        XCTAssertEqual(TempoPeriodicity.quality(strength: 0.45), 1)
+        XCTAssertEqual(TempoPeriodicity.quality(strength: 0.9), 1)
+    }
+}
+
 final class TempoConsensusTests: XCTestCase {
     func test_confidence_follows_repeatability_and_spread() throws {
         var consensus = TempoConsensus()

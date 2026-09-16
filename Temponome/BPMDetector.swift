@@ -57,6 +57,71 @@ enum RhythmGridEstimator {
     }
 }
 
+// Aubio keeps reporting a period even for arhythmic audio, and re-reading that
+// tracker agrees with itself. Check the audio directly instead: how strongly does
+// the energy envelope repeat at the reported beat (or two-beat) period?
+enum TempoPeriodicity {
+    static let frameDuration: Double = 0.005
+
+    static func strength(samples: [Float], sampleRate: Double, bpm: Double) -> Double {
+        guard bpm.isFinite, bpm > 0, sampleRate > 0 else { return 0 }
+        let frameLength = max(1, Int(sampleRate * frameDuration))
+        let frameCount = samples.count / frameLength
+        guard frameCount > 2 else { return 0 }
+
+        var envelope = [Float](repeating: 0, count: frameCount)
+        samples.withUnsafeBufferPointer { pointer in
+            for frame in 0..<frameCount {
+                var meanSquare: Float = 0
+                vDSP_measqv(pointer.baseAddress! + frame * frameLength, 1, &meanSquare, vDSP_Length(frameLength))
+                envelope[frame] = sqrt(meanSquare)
+            }
+        }
+
+        // Half-wave rectified flux emphasizes attacks; removing the mean keeps
+        // sustained loudness from correlating at every lag.
+        var flux = [Float](repeating: 0, count: frameCount)
+        for frame in 1..<frameCount {
+            flux[frame] = max(0, envelope[frame] - envelope[frame - 1])
+        }
+        var mean: Float = 0
+        vDSP_meanv(flux, 1, &mean, vDSP_Length(frameCount))
+        var negativeMean = -mean
+        let centeredFlux = [Float](unsafeUninitializedCapacity: frameCount) { buffer, initializedCount in
+            vDSP_vsadd(flux, 1, &negativeMean, buffer.baseAddress!, 1, vDSP_Length(frameCount))
+            initializedCount = frameCount
+        }
+        flux = centeredFlux
+        var energy: Float = 0
+        vDSP_dotpr(flux, 1, flux, 1, &energy, vDSP_Length(frameCount))
+        guard energy > 0 else { return 0 }
+
+        let beatFrames = 60 / bpm / frameDuration
+        // Half-time grooves repeat most strongly every two beats.
+        let lags = [beatFrames, beatFrames * 2].flatMap { period -> [Int] in
+            let center = Int(period.rounded())
+            return [center - 1, center, center + 1]
+        }
+        var best: Float = 0
+        for lag in lags where lag > 0 && lag * 3 <= frameCount {
+            var correlation: Float = 0
+            flux.withUnsafeBufferPointer { pointer in
+                vDSP_dotpr(pointer.baseAddress!, 1, pointer.baseAddress! + lag, 1, &correlation, vDSP_Length(frameCount - lag))
+            }
+            best = max(best, correlation / energy)
+        }
+        return Double(min(1, max(0, best)))
+    }
+
+    // Arhythmic audio scores below 0.06 at aubio's guess and rhythmic aliases stay
+    // under 0.2, while real grooves and click tracks reach 0.45 and above.
+    static let corroborationThreshold: Double = 0.3
+
+    static func quality(strength: Double) -> Double {
+        min(1, max(0, (strength - 0.15) / 0.3))
+    }
+}
+
 struct TempoConsensus {
     private(set) var observations: [Double] = []
 
@@ -273,6 +338,8 @@ class BPMDetector {
     private let maxBPM: Double = 200
     private let minAnalysisSeconds: Double = 3.0
     private let maxBufferedSeconds: Double = 12.0
+    // An uncorroborated tempo keeps the session listening for a better one, but not forever.
+    private let maxUncorroboratedListeningSeconds: Double = 20.0
 
     private var aubioDetector: AubioTempoDetector?
     private var onsetDetector: AubioOnsetDetector?
@@ -280,6 +347,7 @@ class BPMDetector {
     private var onsetSampleBuffer: [Float] = []
     private var audioBuffer: [Float] = []
     private var startAt: Date?
+    private var sessionStartedAt: Date?
     private let inputQueue = DispatchQueue(label: "temponome.detector.input", qos: .userInitiated)
     private var lastAnalysisAt: Date?
     private var tempoConsensus = TempoConsensus()
@@ -376,7 +444,8 @@ class BPMDetector {
         let normalizedBPM = gridEstimate.map {
             normalizeTempo($0.bpm, minBPM: minBPM, maxBPM: maxBPM)
         } ?? aubioBPM
-        let normalizedConfidence = min(1.0, max(0.0, confidence))
+        let periodicity = TempoPeriodicity.strength(samples: samples, sampleRate: sampleRate, bpm: normalizedBPM)
+        let normalizedConfidence = min(1.0, max(0.0, confidence)) * TempoPeriodicity.quality(strength: periodicity)
 
         return BeatDetectionResult(bpm: normalizedBPM, confidence: normalizedConfidence)
     }
@@ -394,6 +463,7 @@ class BPMDetector {
             }
             if self.startAt == nil {
                 self.startAt = self.now()
+                self.sessionStartedAt = self.sessionStartedAt ?? self.startAt
                 self.currentSampleRate = sampleRate
                 // Initialize aubio detector with correct sample rate
                 self.aubioDetector = AubioTempoDetector(
@@ -570,7 +640,12 @@ class BPMDetector {
 
         self.tempoConsensus.add(normalizedBPM)
         if let stableBPM = self.tempoConsensus.stableEstimate() {
-            Logger.detector.info("analyze: stable bpm=\(stableBPM, format: .fixed(precision: 2)) from \(self.tempoConsensus.observations.count) observations")
+            let periodicity = self.periodicityStrength(for: stableBPM)
+            guard periodicity >= TempoPeriodicity.corroborationThreshold else {
+                Logger.detector.info("analyze: stable bpm=\(stableBPM, format: .fixed(precision: 2)) lacks rhythmic support (periodicity=\(periodicity, format: .fixed(precision: 2))); continuing to listen")
+                return
+            }
+            Logger.detector.info("analyze: stable bpm=\(stableBPM, format: .fixed(precision: 2)) periodicity=\(periodicity, format: .fixed(precision: 2)) from \(self.tempoConsensus.observations.count) observations")
             self.finish(with: stableBPM)
         } else {
             Logger.detector.debug("analyze: candidate bpm=\(normalizedBPM, format: .fixed(precision: 2)); waiting for consensus (\(self.tempoConsensus.observations.count) observations)")
@@ -610,9 +685,20 @@ class BPMDetector {
         }
     }
 
+    // Called on inputQueue.
+    private func periodicityStrength(for bpm: Double) -> Double {
+        TempoPeriodicity.strength(samples: audioBuffer, sampleRate: currentSampleRate, bpm: bpm)
+    }
+
+    private func hasExhaustedListeningBudget() -> Bool {
+        guard let sessionStartedAt else { return false }
+        return now().timeIntervalSince(sessionStartedAt) >= maxUncorroboratedListeningSeconds
+    }
+
     private func clearState() {
         audioBuffer.removeAll()
         startAt = nil
+        sessionStartedAt = nil
         lastAnalysisAt = nil
         tempoConsensus = TempoConsensus()
         beatDetectedSinceLastAnalysis = false
@@ -632,8 +718,10 @@ class BPMDetector {
     private func finish(with bpm: Double, bestEffort: Bool = false) {
         let completedGeneration = generation
         // Timeout results have fewer agreeing observations, so never show high confidence.
-        let confidence = min(tempoConsensus.confidence(for: bpm), bestEffort ? 0.74 : 1)
-        Logger.detector.info("finish: bpm=\(bpm, format: .fixed(precision: 2)) confidence=\(confidence, format: .fixed(precision: 2)) bestEffort=\(bestEffort)")
+        let repeatability = min(tempoConsensus.confidence(for: bpm), bestEffort ? 0.74 : 1)
+        let periodicity = periodicityStrength(for: bpm)
+        let confidence = repeatability * TempoPeriodicity.quality(strength: periodicity)
+        Logger.detector.info("finish: bpm=\(bpm, format: .fixed(precision: 2)) confidence=\(confidence, format: .fixed(precision: 2)) repeatability=\(repeatability, format: .fixed(precision: 2)) periodicity=\(periodicity, format: .fixed(precision: 2)) bestEffort=\(bestEffort)")
         isAcceptingInput = false
         clearState()
         hasPendingResult = true
@@ -655,6 +743,10 @@ class BPMDetector {
             guard isAcceptingInput,
                   let bpm = tempoConsensus.bestEffortEstimate(),
                   emaRMS >= silenceRmsThreshold || everHadSignal else { return false }
+            if periodicityStrength(for: bpm) < TempoPeriodicity.corroborationThreshold && !hasExhaustedListeningBudget() {
+                Logger.detector.info("timeout: candidate bpm=\(bpm, format: .fixed(precision: 2)) lacks rhythmic support; keep listening")
+                return false
+            }
             finish(with: bpm, bestEffort: true)
             return true
         }
@@ -662,7 +754,9 @@ class BPMDetector {
 
     func shouldContinueListeningOnTimeout() -> Bool {
         inputQueue.sync {
-            isAcceptingInput && (!everHadSignal || tempoConsensus.bestEffortEstimate() == nil)
+            guard isAcceptingInput else { return false }
+            guard everHadSignal, let bpm = tempoConsensus.bestEffortEstimate() else { return true }
+            return periodicityStrength(for: bpm) < TempoPeriodicity.corroborationThreshold && !hasExhaustedListeningBudget()
         }
     }
 }

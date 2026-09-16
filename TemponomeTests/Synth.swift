@@ -39,6 +39,30 @@ enum Synth {
 
         return out
     }
+
+    /// Generate clicks at random, non-repeating intervals: audible signal without a tempo.
+    static func irregularClicks(seconds: Double,
+                                sampleRate: Double = 44100,
+                                seed: UInt64 = 7,
+                                clickAmplitude: Float = 0.9) -> [Float] {
+        let totalSamples = Int(seconds * sampleRate)
+        var out = [Float](repeating: 0, count: totalSamples)
+        let clickLen = max(1, Int(sampleRate * 0.005))
+        let tau: Float = 0.001
+        var rng = SeededGenerator(seed: seed)
+
+        var pos = 0
+        while pos < totalSamples {
+            for i in 0..<clickLen {
+                let idx = pos + i
+                if idx < totalSamples {
+                    out[idx] += clickAmplitude * exp(-(Float(i) / Float(sampleRate)) / tau)
+                }
+            }
+            pos += Int(Double.random(in: 0.15...0.9, using: &rng) * sampleRate)
+        }
+        return out
+    }
 }
 
 private struct SeededGenerator: RandomNumberGenerator {

@@ -75,20 +75,89 @@ final class BPMDetectorStreamingTests: XCTestCase {
         }
     }
 
+    // Regression: aubio guesses a tempo for an intro without a real beat and keeps
+    // re-reporting it, which used to reach consensus and display as high confidence.
+    func test_arhythmic_intro_is_not_reported_and_groove_wins() {
+        let delivered = expectation(description: "Groove tempo delivered")
+        let spy = DetectorSpy { _, bpm in
+            XCTAssertEqual(bpm, 140, accuracy: 2, "Only the real groove tempo may be reported")
+            delivered.fulfill()
+        }
+        let sampleRate = 48000.0
+        let intro = Self.buriedClickIntro(sampleRate: sampleRate)
+        let clock = SimulatedClock()
+        let detector = BPMDetector(now: { clock.now })
+        detector.delegate = spy
+
+        feed(intro, into: detector, sampleRate: sampleRate, startingAt: 0, clock: clock)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(spy.count, 0, "A tempo without rhythmic support must not be finished as stable")
+        XCTAssertFalse(detector.finalizeBestEffort(), "Timeout must not settle on an uncorroborated tempo early")
+        XCTAssertTrue(detector.shouldContinueListeningOnTimeout())
+
+        let groove = Synth.clickTrack(bpm: 140, seconds: 12, sampleRate: sampleRate)
+        feed(groove, into: detector, sampleRate: sampleRate, startingAt: intro.count, clock: clock)
+        wait(for: [delivered], timeout: 2)
+        XCTAssertEqual(spy.count, 1)
+        XCTAssertGreaterThanOrEqual(spy.confidence, 0.4, "A corroborated groove should not be reported as low confidence")
+    }
+
+    func test_uncorroborated_candidate_is_low_confidence_once_listening_budget_is_spent() {
+        let spy = DetectorSpy { _, _ in }
+        let sampleRate = 48000.0
+        let clock = SimulatedClock()
+        let detector = BPMDetector(now: { clock.now })
+        detector.delegate = spy
+
+        // The detector must neither trust the buried tempo nor wait for a better one forever.
+        let samples = Self.buriedClickIntro(sampleRate: sampleRate)
+        XCTAssertLessThan(TempoPeriodicity.strength(samples: samples, sampleRate: sampleRate, bpm: 120),
+                          TempoPeriodicity.corroborationThreshold)
+
+        feed(samples, into: detector, sampleRate: sampleRate, startingAt: 0, clock: clock)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(spy.count, 0)
+        XCTAssertFalse(detector.finalizeBestEffort(), "Uncorroborated candidate must not be finalized early")
+        XCTAssertTrue(detector.shouldContinueListeningOnTimeout())
+
+        clock.now = Date(timeIntervalSince1970: 21)
+        XCTAssertTrue(detector.finalizeBestEffort(), "Once the budget is spent, the candidate is reported")
+        XCTAssertFalse(detector.shouldContinueListeningOnTimeout())
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(spy.count, 1)
+        XCTAssertEqual(BPMConfidence(score: spy.confidence), .low)
+    }
+
+    // Loud irregular hits bury a quiet 120 BPM click: aubio keeps repeating a tempo
+    // that the energy envelope barely supports.
+    private static func buriedClickIntro(sampleRate: Double) -> [Float] {
+        let irregular = Synth.irregularClicks(seconds: 12, sampleRate: sampleRate, seed: 2)
+        let quietClicks = Synth.clickTrack(bpm: 120, seconds: 12, sampleRate: sampleRate, clickAmplitude: 0.3)
+        return zip(irregular, quietClicks).map { min(1, $0 + $1) }
+    }
+
+    // 511 verifies that aubio's 64-sample hop carries leftovers between callbacks.
+    private func feed(_ samples: [Float], into detector: BPMDetector, sampleRate: Double, startingAt sampleOffset: Int, clock: SimulatedClock) {
+        for offset in stride(from: 0, to: samples.count, by: 511) {
+            let end = min(samples.count, offset + 511)
+            clock.now = Date(timeIntervalSince1970: Double(sampleOffset + offset) / sampleRate)
+            detector.processAudioBuffer(buffer(samples[offset..<end], sampleRate: sampleRate))
+        }
+    }
+
     private func feedSession(delegate: BPMDetectorDelegate) -> BPMDetector {
-        var time = Date(timeIntervalSince1970: 0)
-        let detector = BPMDetector(now: { time })
+        let clock = SimulatedClock()
+        let detector = BPMDetector(now: { clock.now })
         detector.delegate = delegate
         let sampleRate = 48000.0
         let samples = Synth.clickTrack(bpm: 120, seconds: 12, sampleRate: sampleRate)
-        // 511 verifies that aubio's 64-sample hop carries leftovers between callbacks.
-        for offset in stride(from: 0, to: samples.count, by: 511) {
-            let end = min(samples.count, offset + 511)
-            time = Date(timeIntervalSince1970: Double(offset) / sampleRate)
-            detector.processAudioBuffer(buffer(samples[offset..<end], sampleRate: sampleRate))
-        }
+        feed(samples, into: detector, sampleRate: sampleRate, startingAt: 0, clock: clock)
         return detector
     }
+}
+
+private final class SimulatedClock {
+    var now = Date(timeIntervalSince1970: 0)
 }
 
 private final class DetectorSpy: BPMDetectorDelegate {
