@@ -115,6 +115,29 @@ final class RhythmGridEstimatorTests: XCTestCase {
     }
 }
 
+final class AubioOnsetDetectorTests: XCTestCase {
+    func test_quiet_attacks_preserve_the_same_rhythmic_grid() throws {
+        for sampleRate in [44_100.0, 48_000] {
+            for gain: Float in [1, 0.1, 0.05] {
+                let samples = Synth.eighthNotePercussion(bpm: 120, seconds: 8, sampleRate: sampleRate)
+                    .map { $0 * gain }
+                let detector = AubioOnsetDetector(sampleRate: UInt32(sampleRate))
+                let hopSize = Int(detector.hopSizeValue)
+                var onsets: [Double] = []
+                for offset in stride(from: 0, to: samples.count, by: hopSize) {
+                    let end = min(samples.count, offset + hopSize)
+                    if let time = detector.process(samples: samples[offset..<end]) {
+                        onsets.append(time)
+                    }
+                }
+                let estimate = try XCTUnwrap(RhythmGridEstimator.estimate(onsetTimes: onsets),
+                                            "Quiet attacks must still define the grid at gain \(gain)")
+                XCTAssertEqual(estimate.bpm, 120, accuracy: 0.25)
+            }
+        }
+    }
+}
+
 final class TempoPeriodicityTests: XCTestCase {
     private let sr = 48000.0
 

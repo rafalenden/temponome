@@ -62,7 +62,7 @@ scheme for the Archive action.
 
 ## Technical Details
 
-- Uses aubio tempo detection plus a transient-onset grid estimator to resolve octave and 2:3 rhythmic aliases (for example, 116 BPM versus 174 BPM). The estimator prefers a distinct eighth-note grid, falls back to sixteenth notes for syncopated rhythms, and preserves fast tempos within the supported range. A grid cannot override a tracker tempo with clearly stronger beat-period evidence, preventing swung subdivisions from being mistaken for a faster straight rhythm
+- Uses aubio tempo detection plus a transient-onset grid estimator to resolve octave and 2:3 rhythmic aliases (for example, 116 BPM versus 174 BPM). The estimator prefers a distinct eighth-note grid, falls back to sixteenth notes for syncopated rhythms, and preserves fast tempos within the supported range. A grid cannot override a tracker tempo with clearly stronger beat-period evidence, preventing swung subdivisions from being mistaken for a faster straight rhythm. Onset detection uses a lower silence cutoff to preserve quiet attacks at reduced playback levels; result delivery still uses the overall signal gate
 - Analyzes BPM in the range of 60-200 BPM
 - Runs as a background menu bar application (LSUIElement)
 - CoreAudio device IO callback implemented in Swift via @convention(c), no Objective‑C bridging required

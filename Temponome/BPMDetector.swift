@@ -294,9 +294,11 @@ final class AubioOnsetDetector {
     init(sampleRate: UInt32,
          bufferSize: UInt32 = 2048,
          hopSize: UInt32 = 256,
-         silenceThreshold: Float = -40) {
+         silenceThreshold: Float = -60) {
         self.hopSize = hopSize
 
+        // Quiet attacks can define the grid even when they are below the tempo
+        // tracker's cutoff. Overall signal gating still controls result delivery.
         onset = new_aubio_onset("default", bufferSize, hopSize, sampleRate)
         if let onset {
             aubio_onset_set_silence(onset, silenceThreshold)
@@ -405,7 +407,7 @@ class BPMDetector {
         )
         let onsetDetector = AubioOnsetDetector(
             sampleRate: UInt32(sampleRate),
-            silenceThreshold: -40
+            silenceThreshold: -60
         )
         var onsetTimes: [Double] = []
 
@@ -480,7 +482,7 @@ class BPMDetector {
                 )
                 self.onsetDetector = AubioOnsetDetector(
                     sampleRate: UInt32(sampleRate),
-                    silenceThreshold: -40
+                    silenceThreshold: -60
                 )
                 Logger.detector.debug("first buffer received, initialized aubio tempo and onset detectors")
             }
@@ -529,7 +531,7 @@ class BPMDetector {
                                 )
                                 self.onsetDetector = AubioOnsetDetector(
                                     sampleRate: UInt32(sampleRate),
-                                    silenceThreshold: -40
+                                    silenceThreshold: -60
                                 )
                                 Logger.detector.notice("signal detected – resetting buffer and aubio detector")
                             }
@@ -673,7 +675,8 @@ class BPMDetector {
         // Swung/triplet subdivisions can fit a straight grid at 3/2 the beat
         // tempo. That grid must not override stronger independent beat evidence
         // and then use its own fit to claim high confidence in the wrong tempo.
-        if trackerSupport >= 0.15 && trackerSupport - gridSupport >= 0.1 {
+        if gridSupport < TempoPeriodicity.corroborationThreshold,
+           trackerSupport >= 0.08, trackerSupport - gridSupport >= 0.05 {
             return nil
         }
         return estimate
