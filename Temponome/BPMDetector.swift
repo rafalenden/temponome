@@ -60,6 +60,20 @@ enum RhythmGridEstimator {
     }
 }
 
+// A sensitive onset pass recovers attacks masked by dense mixes. Keep the
+// selective pass when it has a grid; weak texture must not displace it.
+enum AdaptiveRhythmGrid {
+    static func estimate(onsetTimes: [Double], sensitiveOnsetTimes: [Double],
+                         minBPM: Double = 60, maxBPM: Double = 200) -> RhythmGridEstimate? {
+        if let primary = RhythmGridEstimator.estimate(onsetTimes: onsetTimes, minBPM: minBPM, maxBPM: maxBPM) {
+            return primary
+        }
+        guard let fallback = RhythmGridEstimator.estimate(onsetTimes: sensitiveOnsetTimes, minBPM: minBPM, maxBPM: maxBPM),
+              fallback.score >= 0.85 else { return nil }
+        return fallback
+    }
+}
+
 // Aubio keeps reporting a period even for arhythmic audio, and re-reading that
 // tracker agrees with itself. Check the audio directly instead: how strongly does
 // the energy envelope repeat at the reported beat (or two-beat) period?
@@ -294,7 +308,7 @@ final class AubioOnsetDetector {
     init(sampleRate: UInt32,
          bufferSize: UInt32 = 2048,
          hopSize: UInt32 = 256,
-         silenceThreshold: Float = -60) {
+         silenceThreshold: Float = -60, threshold: Float = 0.6) {
         self.hopSize = hopSize
 
         // Quiet attacks can define the grid even when they are below the tempo
@@ -303,7 +317,7 @@ final class AubioOnsetDetector {
         if let onset {
             aubio_onset_set_silence(onset, silenceThreshold)
             // Ignore weak texture transients that obscure the rhythmic grid.
-            aubio_onset_set_threshold(onset, 0.6)
+            aubio_onset_set_threshold(onset, threshold)
         }
         inputBuffer = new_fvec(hopSize)
         outputBuffer = new_fvec(1)
@@ -350,6 +364,8 @@ class BPMDetector {
 
     private var aubioDetector: AubioTempoDetector?
     private var onsetDetector: AubioOnsetDetector?
+    private var sensitiveOnsetDetector: AubioOnsetDetector?
+    private var sensitiveOnsetTimes: [Double] = []
     private var onsetTimes: [Double] = []
     private var latestGridEstimate: RhythmGridEstimate?
     private var onsetSampleBuffer: [Float] = []
@@ -409,6 +425,8 @@ class BPMDetector {
             sampleRate: UInt32(sampleRate),
             silenceThreshold: -60
         )
+        let sensitiveOnsetDetector = AubioOnsetDetector(sampleRate: UInt32(sampleRate), threshold: 0.1)
+        var sensitiveOnsetTimes: [Double] = []
         var onsetTimes: [Double] = []
 
         var offset = 0
@@ -432,12 +450,16 @@ class BPMDetector {
             if let onsetTime = onsetDetector.process(samples: samples[onsetOffset..<end]) {
                 onsetTimes.append(onsetTime)
             }
+            if let time = sensitiveOnsetDetector.process(samples: samples[onsetOffset..<end]) {
+                sensitiveOnsetTimes.append(time)
+            }
         }
 
         let bpm = Double(detector.getBPM())
         let confidence = Double(detector.getConfidence())
-        let rawGridEstimate = RhythmGridEstimator.estimate(
+        let rawGridEstimate = AdaptiveRhythmGrid.estimate(
             onsetTimes: onsetTimes,
+            sensitiveOnsetTimes: sensitiveOnsetTimes,
             minBPM: minBPM,
             maxBPM: maxBPM
         )
@@ -484,6 +506,7 @@ class BPMDetector {
                     sampleRate: UInt32(sampleRate),
                     silenceThreshold: -60
                 )
+                self.sensitiveOnsetDetector = AubioOnsetDetector(sampleRate: UInt32(sampleRate), threshold: 0.1)
                 Logger.detector.debug("first buffer received, initialized aubio tempo and onset detectors")
             }
 
@@ -518,6 +541,7 @@ class BPMDetector {
                                 self.tempoConsensus = TempoConsensus()
                                 self.beatDetectedSinceLastAnalysis = false
                                 self.onsetTimes.removeAll(keepingCapacity: true)
+                                self.sensitiveOnsetTimes.removeAll(keepingCapacity: true)
                                 self.latestGridEstimate = nil
                                 self.onsetSampleBuffer.removeAll(keepingCapacity: true)
                                 self.tempoSampleBuffer.removeAll(keepingCapacity: true)
@@ -533,6 +557,7 @@ class BPMDetector {
                                     sampleRate: UInt32(sampleRate),
                                     silenceThreshold: -60
                                 )
+                                self.sensitiveOnsetDetector = AubioOnsetDetector(sampleRate: UInt32(sampleRate), threshold: 0.1)
                                 Logger.detector.notice("signal detected – resetting buffer and aubio detector")
                             }
                         }
@@ -575,6 +600,10 @@ class BPMDetector {
                         self.onsetTimes.append(onsetTime)
                         let cutoff = onsetTime - self.maxBufferedSeconds
                         self.onsetTimes.removeAll { $0 < cutoff }
+                    }
+                    if let time = self.sensitiveOnsetDetector?.process(samples: self.onsetSampleBuffer[0..<hopSize]) {
+                        self.sensitiveOnsetTimes.append(time)
+                        self.sensitiveOnsetTimes.removeAll { $0 < time - self.maxBufferedSeconds }
                     }
                     self.onsetSampleBuffer.removeFirst(hopSize)
                 }
@@ -621,8 +650,9 @@ class BPMDetector {
 
         Logger.detector.info("analyze: aubio bpm=\(bpm, format: .fixed(precision: 2)) conf=\(confidence, format: .fixed(precision: 2))")
 
-        let rawGridEstimate = RhythmGridEstimator.estimate(
+        let rawGridEstimate = AdaptiveRhythmGrid.estimate(
             onsetTimes: onsetSnapshot,
+            sensitiveOnsetTimes: sensitiveOnsetTimes,
             minBPM: self.minBPM,
             maxBPM: self.maxBPM
         )
@@ -738,6 +768,8 @@ class BPMDetector {
         beatDetectedSinceLastAnalysis = false
         aubioDetector = nil
         onsetDetector = nil
+        sensitiveOnsetDetector = nil
+        sensitiveOnsetTimes.removeAll()
         onsetTimes.removeAll()
         latestGridEstimate = nil
         onsetSampleBuffer.removeAll()
