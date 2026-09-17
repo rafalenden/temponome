@@ -55,6 +55,26 @@ enum Synth {
         return samples
     }
 
+    /// Straight bass beats under swung high-frequency percussion.
+    static func swungPercussion(bpm: Double, seconds: Double, sampleRate: Double) -> [Float] {
+        var samples = [Float](repeating: 0, count: Int(seconds * sampleRate))
+        let beatDuration = 60 / bpm
+        func addHit(at time: Double, frequency: Double, amplitude: Double, decay: Double) {
+            let start = Int(time * sampleRate)
+            for offset in 0..<Int(sampleRate * decay * 6) where start + offset < samples.count {
+                let t = Double(offset) / sampleRate
+                samples[start + offset] += Float(amplitude * exp(-t / decay) * sin(2 * .pi * frequency * t))
+            }
+        }
+        for beat in 0..<Int(seconds / beatDuration) {
+            let time = 0.05 + Double(beat) * beatDuration
+            addHit(at: time, frequency: 70, amplitude: 0.8, decay: 0.04)
+            addHit(at: time, frequency: 2000, amplitude: 0.35, decay: 0.008)
+            addHit(at: time + beatDuration * 2 / 3, frequency: 2000, amplitude: 0.35, decay: 0.008)
+        }
+        return samples
+    }
+
     /// Generate clicks at random, non-repeating intervals: audible signal without a tempo.
     static func irregularClicks(seconds: Double,
                                 sampleRate: Double = 44100,

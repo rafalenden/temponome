@@ -63,6 +63,23 @@ final class BPMDetectorStreamingTests: XCTestCase {
         }
     }
 
+    func test_swung_stream_reports_129_instead_of_194() {
+        for sampleRate in [44_100.0, 48_000] {
+            let delivered = expectation(description: "Swung groove at \(sampleRate) Hz")
+            let spy = DetectorSpy { _, bpm in
+                XCTAssertEqual(bpm, 129, accuracy: 1)
+                delivered.fulfill()
+            }
+            let clock = SimulatedClock()
+            let detector = BPMDetector(now: { clock.now })
+            detector.delegate = spy
+            let samples = Synth.swungPercussion(bpm: 129, seconds: 12, sampleRate: sampleRate)
+            feed(samples, into: detector, sampleRate: sampleRate, startingAt: 0, clock: clock)
+            wait(for: [delivered], timeout: 2)
+            XCTAssertEqual(spy.count, 1)
+        }
+    }
+
     func test_reset_discards_queued_result_before_next_session() {
         let delivered = expectation(description: "Only replacement session delivered")
         var replacement: BPMDetector?

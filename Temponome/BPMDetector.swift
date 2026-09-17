@@ -434,19 +434,21 @@ class BPMDetector {
 
         let bpm = Double(detector.getBPM())
         let confidence = Double(detector.getConfidence())
-        let gridEstimate = RhythmGridEstimator.estimate(
+        let rawGridEstimate = RhythmGridEstimator.estimate(
             onsetTimes: onsetTimes,
             minBPM: minBPM,
             maxBPM: maxBPM
         )
 
-        guard bpm > 0 || gridEstimate != nil else {
+        guard bpm > 0 || rawGridEstimate != nil else {
             return BeatDetectionResult(bpm: minBPM, confidence: 0)
         }
 
         let aubioBPM = bpm > 0
             ? normalizeTempo(bpm, minBPM: minBPM, maxBPM: maxBPM)
             : minBPM
+        let gridEstimate = supportedGridEstimate(rawGridEstimate, trackerBPM: bpm > 0 ? aubioBPM : 0,
+                                                 samples: samples, sampleRate: sampleRate)
         let normalizedBPM = gridEstimate?.bpm ?? aubioBPM
         let periodicity = rhythmicStrength(samples: samples, sampleRate: sampleRate, bpm: normalizedBPM, gridEstimate: gridEstimate)
         let normalizedConfidence = min(1.0, max(0.0, confidence)) * TempoPeriodicity.quality(strength: periodicity)
@@ -617,15 +619,14 @@ class BPMDetector {
 
         Logger.detector.info("analyze: aubio bpm=\(bpm, format: .fixed(precision: 2)) conf=\(confidence, format: .fixed(precision: 2))")
 
-        let gridEstimate = RhythmGridEstimator.estimate(
+        let rawGridEstimate = RhythmGridEstimator.estimate(
             onsetTimes: onsetSnapshot,
             minBPM: self.minBPM,
             maxBPM: self.maxBPM
         )
 
-        latestGridEstimate = gridEstimate
-
-        guard bpm > 0 || gridEstimate != nil else {
+        latestGridEstimate = nil
+        guard bpm > 0 || rawGridEstimate != nil else {
             Logger.detector.debug("analyze: no tempo detected yet")
             return
         }
@@ -633,7 +634,13 @@ class BPMDetector {
         let aubioBPM = bpm > 0
             ? Self.normalizeTempo(bpm, minBPM: self.minBPM, maxBPM: self.maxBPM)
             : self.minBPM
+        let gridEstimate = Self.supportedGridEstimate(rawGridEstimate, trackerBPM: bpm > 0 ? aubioBPM : 0,
+                                                      samples: audioBuffer, sampleRate: sampleRate)
+        latestGridEstimate = gridEstimate
         let normalizedBPM = gridEstimate?.bpm ?? aubioBPM
+        if rawGridEstimate != nil && gridEstimate == nil {
+            Logger.detector.info("analyze: rejecting onset grid contradicted by stronger beat-period evidence")
+        }
         if let gridEstimate {
             Logger.detector.info("analyze: onset grid bpm=\(gridEstimate.bpm, format: .fixed(precision: 2)) score=\(gridEstimate.score, format: .fixed(precision: 2)) margin=\(gridEstimate.margin, format: .fixed(precision: 2))")
         }
@@ -655,6 +662,21 @@ class BPMDetector {
         } else {
             Logger.detector.debug("analyze: candidate bpm=\(normalizedBPM, format: .fixed(precision: 2)); waiting for consensus (\(self.tempoConsensus.observations.count) observations)")
         }
+    }
+
+    private static func supportedGridEstimate(_ estimate: RhythmGridEstimate?, trackerBPM: Double,
+                                               samples: [Float], sampleRate: Double) -> RhythmGridEstimate? {
+        guard let estimate, trackerBPM > 0,
+              abs(estimate.bpm - trackerBPM) > 1.5 else { return estimate }
+        let trackerSupport = TempoPeriodicity.strength(samples: samples, sampleRate: sampleRate, bpm: trackerBPM)
+        let gridSupport = TempoPeriodicity.strength(samples: samples, sampleRate: sampleRate, bpm: estimate.bpm)
+        // Swung/triplet subdivisions can fit a straight grid at 3/2 the beat
+        // tempo. That grid must not override stronger independent beat evidence
+        // and then use its own fit to claim high confidence in the wrong tempo.
+        if trackerSupport >= 0.15 && trackerSupport - gridSupport >= 0.1 {
+            return nil
+        }
+        return estimate
     }
 
     private static func rhythmicStrength(samples: [Float], sampleRate: Double, bpm: Double,

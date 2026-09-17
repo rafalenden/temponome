@@ -50,6 +50,17 @@ final class BPMDetectorAnalysisTests: XCTestCase {
         }
     }
 
+    func test_swing_grid_does_not_override_stronger_beat_period() throws {
+        for sampleRate in [44_100.0, 48_000] {
+            for bpm in [100.0, 120, 129] {
+                let samples = Synth.swungPercussion(bpm: bpm, seconds: 8, sampleRate: sampleRate)
+                let result = try BPMDetector.analyze(samples: samples, sampleRate: sampleRate)
+                XCTAssertEqual(result.bpm, bpm, accuracy: 1,
+                               "Swung subdivisions must not report the 3:2 alias at \(bpm * 1.5) BPM")
+            }
+        }
+    }
+
     func test_not_enough_data() {
         let sr = 44100.0
         let samples = Synth.clickTrack(bpm: 120, seconds: 0.5, sampleRate: sr)
