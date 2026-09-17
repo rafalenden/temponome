@@ -45,6 +45,24 @@ final class BPMDetectorStreamingTests: XCTestCase {
         XCTAssertFalse(detector.finalizeBestEffort())
     }
 
+    func test_fast_eighth_note_stream_reports_174_instead_of_116_or_87() {
+        for sampleRate in [44_100.0, 48_000] {
+            let delivered = expectation(description: "Fast groove at \(sampleRate) Hz")
+            let spy = DetectorSpy { _, bpm in
+                XCTAssertEqual(bpm, 174, accuracy: 1)
+                delivered.fulfill()
+            }
+            let clock = SimulatedClock()
+            let detector = BPMDetector(now: { clock.now })
+            detector.delegate = spy
+            let samples = Synth.eighthNotePercussion(bpm: 174, seconds: 12, sampleRate: sampleRate)
+            feed(samples, into: detector, sampleRate: sampleRate, startingAt: 0, clock: clock)
+            wait(for: [delivered], timeout: 2)
+            XCTAssertEqual(spy.count, 1)
+            XCTAssertGreaterThanOrEqual(spy.confidence, 0.4)
+        }
+    }
+
     func test_reset_discards_queued_result_before_next_session() {
         let delivered = expectation(description: "Only replacement session delivered")
         var replacement: BPMDetector?

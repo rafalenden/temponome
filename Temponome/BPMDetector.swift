@@ -33,27 +33,30 @@ enum RhythmGridEstimator {
         }
         guard differences.count >= 20 else { return nil }
 
-        let candidates = stride(from: minBPM, through: maxBPM, by: 0.25).map { bpm -> (bpm: Double, score: Double) in
-            // Scoring pairwise distances against a sixteenth-note grid avoids
-            // needing to know the downbeat and exposes 2:3 tempo aliases.
-            let sixteenthDuration = 60 / bpm / 4
-            let score = differences.reduce(0.0) { total, difference in
-                let gridUnits = difference / sixteenthDuration
-                let fractionalError = abs(gridUnits - gridUnits.rounded())
-                return total + exp(-0.5 * pow(fractionalError / 0.08, 2))
-            } / Double(differences.count)
-            return (bpm, score)
-        }.sorted { $0.score > $1.score }
+        // Prefer an eighth-note grid when it is unambiguous. A continuous
+        // eighth-note pulse otherwise ties its half-time sixteenth-note grid,
+        // allowing a 2:3 alias from the beat tracker to survive.
+        for subdivisions in [2.0, 4.0] {
+            let candidates = stride(from: minBPM, through: maxBPM, by: 0.25).map { bpm -> (bpm: Double, score: Double) in
+                let gridDuration = 60 / bpm / subdivisions
+                let score = differences.reduce(0.0) { total, difference in
+                    let gridUnits = difference / gridDuration
+                    let fractionalError = abs(gridUnits - gridUnits.rounded())
+                    return total + exp(-0.5 * pow(fractionalError / 0.08, 2))
+                } / Double(differences.count)
+                return (bpm, score)
+            }.sorted { $0.score > $1.score }
 
-        guard let best = candidates.first,
-              let runnerUp = candidates.first(where: { abs($0.bpm - best.bpm) > 2 }),
-              best.score >= 0.7 else {
-            return nil
+            guard let best = candidates.first,
+                  let runnerUp = candidates.first(where: { abs($0.bpm - best.bpm) > 2 }) else {
+                continue
+            }
+            let margin = best.score - runnerUp.score
+            if best.score >= 0.7 && margin >= 0.12 {
+                return RhythmGridEstimate(bpm: best.bpm, score: best.score, margin: margin)
+            }
         }
-
-        let margin = best.score - runnerUp.score
-        guard margin >= 0.12 else { return nil }
-        return RhythmGridEstimate(bpm: best.bpm, score: best.score, margin: margin)
+        return nil
     }
 }
 
@@ -297,6 +300,8 @@ final class AubioOnsetDetector {
         onset = new_aubio_onset("default", bufferSize, hopSize, sampleRate)
         if let onset {
             aubio_onset_set_silence(onset, silenceThreshold)
+            // Ignore weak texture transients that obscure the rhythmic grid.
+            aubio_onset_set_threshold(onset, 0.6)
         }
         inputBuffer = new_fvec(hopSize)
         outputBuffer = new_fvec(1)
@@ -344,6 +349,7 @@ class BPMDetector {
     private var aubioDetector: AubioTempoDetector?
     private var onsetDetector: AubioOnsetDetector?
     private var onsetTimes: [Double] = []
+    private var latestGridEstimate: RhythmGridEstimate?
     private var onsetSampleBuffer: [Float] = []
     private var audioBuffer: [Float] = []
     private var startAt: Date?
@@ -441,10 +447,8 @@ class BPMDetector {
         let aubioBPM = bpm > 0
             ? normalizeTempo(bpm, minBPM: minBPM, maxBPM: maxBPM)
             : minBPM
-        let normalizedBPM = gridEstimate.map {
-            normalizeTempo($0.bpm, minBPM: minBPM, maxBPM: maxBPM)
-        } ?? aubioBPM
-        let periodicity = TempoPeriodicity.strength(samples: samples, sampleRate: sampleRate, bpm: normalizedBPM)
+        let normalizedBPM = gridEstimate?.bpm ?? aubioBPM
+        let periodicity = rhythmicStrength(samples: samples, sampleRate: sampleRate, bpm: normalizedBPM, gridEstimate: gridEstimate)
         let normalizedConfidence = min(1.0, max(0.0, confidence)) * TempoPeriodicity.quality(strength: periodicity)
 
         return BeatDetectionResult(bpm: normalizedBPM, confidence: normalizedConfidence)
@@ -510,6 +514,7 @@ class BPMDetector {
                                 self.tempoConsensus = TempoConsensus()
                                 self.beatDetectedSinceLastAnalysis = false
                                 self.onsetTimes.removeAll(keepingCapacity: true)
+                                self.latestGridEstimate = nil
                                 self.onsetSampleBuffer.removeAll(keepingCapacity: true)
                                 self.tempoSampleBuffer.removeAll(keepingCapacity: true)
                                 self.lastResetAt = now
@@ -618,6 +623,8 @@ class BPMDetector {
             maxBPM: self.maxBPM
         )
 
+        latestGridEstimate = gridEstimate
+
         guard bpm > 0 || gridEstimate != nil else {
             Logger.detector.debug("analyze: no tempo detected yet")
             return
@@ -626,9 +633,7 @@ class BPMDetector {
         let aubioBPM = bpm > 0
             ? Self.normalizeTempo(bpm, minBPM: self.minBPM, maxBPM: self.maxBPM)
             : self.minBPM
-        let normalizedBPM = gridEstimate.map {
-            Self.normalizeTempo($0.bpm, minBPM: self.minBPM, maxBPM: self.maxBPM)
-        } ?? aubioBPM
+        let normalizedBPM = gridEstimate?.bpm ?? aubioBPM
         if let gridEstimate {
             Logger.detector.info("analyze: onset grid bpm=\(gridEstimate.bpm, format: .fixed(precision: 2)) score=\(gridEstimate.score, format: .fixed(precision: 2)) margin=\(gridEstimate.margin, format: .fixed(precision: 2))")
         }
@@ -640,16 +645,25 @@ class BPMDetector {
 
         self.tempoConsensus.add(normalizedBPM)
         if let stableBPM = self.tempoConsensus.stableEstimate() {
-            let periodicity = self.periodicityStrength(for: stableBPM)
+            let periodicity = self.rhythmicStrength(for: stableBPM)
             guard periodicity >= TempoPeriodicity.corroborationThreshold else {
-                Logger.detector.info("analyze: stable bpm=\(stableBPM, format: .fixed(precision: 2)) lacks rhythmic support (periodicity=\(periodicity, format: .fixed(precision: 2))); continuing to listen")
+                Logger.detector.info("analyze: stable bpm=\(stableBPM, format: .fixed(precision: 2)) lacks rhythmic support (rhythmicSupport=\(periodicity, format: .fixed(precision: 2))); continuing to listen")
                 return
             }
-            Logger.detector.info("analyze: stable bpm=\(stableBPM, format: .fixed(precision: 2)) periodicity=\(periodicity, format: .fixed(precision: 2)) from \(self.tempoConsensus.observations.count) observations")
+            Logger.detector.info("analyze: stable bpm=\(stableBPM, format: .fixed(precision: 2)) rhythmicSupport=\(periodicity, format: .fixed(precision: 2)) from \(self.tempoConsensus.observations.count) observations")
             self.finish(with: stableBPM)
         } else {
             Logger.detector.debug("analyze: candidate bpm=\(normalizedBPM, format: .fixed(precision: 2)); waiting for consensus (\(self.tempoConsensus.observations.count) observations)")
         }
+    }
+
+    private static func rhythmicStrength(samples: [Float], sampleRate: Double, bpm: Double,
+                                         gridEstimate: RhythmGridEstimate?) -> Double {
+        let periodicity = TempoPeriodicity.strength(samples: samples, sampleRate: sampleRate, bpm: bpm)
+        guard let gridEstimate, abs(gridEstimate.bpm - bpm) <= 1.5 else { return periodicity }
+        // Repeating onset timing can corroborate dense/compressed music even
+        // when individual beat amplitudes differ. Discount partial grid fits.
+        return max(periodicity, gridEstimate.score * gridEstimate.score)
     }
 
     private static func normalizeTempo(_ bpm: Double, minBPM: Double, maxBPM: Double) -> Double {
@@ -657,14 +671,8 @@ class BPMDetector {
         var t = bpm
         while t < minBPM { t *= 2 }
         while t > maxBPM { t /= 2 }
-        let mid = (minBPM + maxBPM) * 0.5
-        let down = t / 2
-        let up = t * 2
-        let dDist = abs(down - mid)
-        let tDist = abs(t - mid)
-        let uDist = abs(up - mid)
-        if down >= minBPM && dDist < tDist { return down }
-        if up <= maxBPM && uDist < tDist { return up }
+        // Preserve in-range tempos: proximity to the range midpoint is not
+        // rhythmic evidence for halving a fast track (174 used to become 87).
         let nearest = t.rounded()
         if abs(t - nearest) < 0.2 {
             return nearest
@@ -686,8 +694,9 @@ class BPMDetector {
     }
 
     // Called on inputQueue.
-    private func periodicityStrength(for bpm: Double) -> Double {
-        TempoPeriodicity.strength(samples: audioBuffer, sampleRate: currentSampleRate, bpm: bpm)
+    private func rhythmicStrength(for bpm: Double) -> Double {
+        Self.rhythmicStrength(samples: audioBuffer, sampleRate: currentSampleRate,
+                              bpm: bpm, gridEstimate: latestGridEstimate)
     }
 
     private func hasExhaustedListeningBudget() -> Bool {
@@ -705,6 +714,7 @@ class BPMDetector {
         aubioDetector = nil
         onsetDetector = nil
         onsetTimes.removeAll()
+        latestGridEstimate = nil
         onsetSampleBuffer.removeAll()
         tempoSampleBuffer.removeAll()
         emaRMS = 0
@@ -719,9 +729,9 @@ class BPMDetector {
         let completedGeneration = generation
         // Timeout results have fewer agreeing observations, so never show high confidence.
         let repeatability = min(tempoConsensus.confidence(for: bpm), bestEffort ? 0.74 : 1)
-        let periodicity = periodicityStrength(for: bpm)
+        let periodicity = rhythmicStrength(for: bpm)
         let confidence = repeatability * TempoPeriodicity.quality(strength: periodicity)
-        Logger.detector.info("finish: bpm=\(bpm, format: .fixed(precision: 2)) confidence=\(confidence, format: .fixed(precision: 2)) repeatability=\(repeatability, format: .fixed(precision: 2)) periodicity=\(periodicity, format: .fixed(precision: 2)) bestEffort=\(bestEffort)")
+        Logger.detector.info("finish: bpm=\(bpm, format: .fixed(precision: 2)) confidence=\(confidence, format: .fixed(precision: 2)) repeatability=\(repeatability, format: .fixed(precision: 2)) rhythmicSupport=\(periodicity, format: .fixed(precision: 2)) bestEffort=\(bestEffort)")
         isAcceptingInput = false
         clearState()
         hasPendingResult = true
@@ -743,7 +753,7 @@ class BPMDetector {
             guard isAcceptingInput,
                   let bpm = tempoConsensus.bestEffortEstimate(),
                   emaRMS >= silenceRmsThreshold || everHadSignal else { return false }
-            if periodicityStrength(for: bpm) < TempoPeriodicity.corroborationThreshold && !hasExhaustedListeningBudget() {
+            if rhythmicStrength(for: bpm) < TempoPeriodicity.corroborationThreshold && !hasExhaustedListeningBudget() {
                 Logger.detector.info("timeout: candidate bpm=\(bpm, format: .fixed(precision: 2)) lacks rhythmic support; keep listening")
                 return false
             }
@@ -756,7 +766,7 @@ class BPMDetector {
         inputQueue.sync {
             guard isAcceptingInput else { return false }
             guard everHadSignal, let bpm = tempoConsensus.bestEffortEstimate() else { return true }
-            return periodicityStrength(for: bpm) < TempoPeriodicity.corroborationThreshold && !hasExhaustedListeningBudget()
+            return rhythmicStrength(for: bpm) < TempoPeriodicity.corroborationThreshold && !hasExhaustedListeningBudget()
         }
     }
 }

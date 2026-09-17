@@ -40,6 +40,21 @@ enum Synth {
         return out
     }
 
+    /// A mathematical percussion pulse with an audible decay on each eighth note.
+    static func eighthNotePercussion(bpm: Double, seconds: Double, sampleRate: Double) -> [Float] {
+        var samples = [Float](repeating: 0, count: Int(seconds * sampleRate))
+        let interval = 30 / bpm
+        for beat in 0..<Int(seconds / interval) {
+            let start = Int((0.05 + Double(beat) * interval) * sampleRate)
+            for offset in 0..<Int(sampleRate * 0.04) where start + offset < samples.count {
+                let time = Double(offset) / sampleRate
+                let amplitude = 0.8 * exp(-time / 0.008)
+                samples[start + offset] += Float(amplitude * sin(2 * .pi * 2000 * time))
+            }
+        }
+        return samples
+    }
+
     /// Generate clicks at random, non-repeating intervals: audible signal without a tempo.
     static func irregularClicks(seconds: Double,
                                 sampleRate: Double = 44100,

@@ -40,6 +40,16 @@ final class BPMDetectorAnalysisTests: XCTestCase {
         XCTAssertTrue(is60 || is120, "Expected ~60 BPM (or ~120 double-time), got \(result.bpm)")
     }
 
+    func test_fast_eighth_note_pulse_is_not_halved_or_reported_as_three_to_two_alias() throws {
+        for sampleRate in [44_100.0, 48_000] {
+            for bpm in [174.0, 190] {
+                let samples = Synth.eighthNotePercussion(bpm: bpm, seconds: 12, sampleRate: sampleRate)
+                let result = try BPMDetector.analyze(samples: samples, sampleRate: sampleRate)
+                XCTAssertEqual(result.bpm, bpm, accuracy: 1)
+            }
+        }
+    }
+
     func test_not_enough_data() {
         let sr = 44100.0
         let samples = Synth.clickTrack(bpm: 120, seconds: 0.5, sampleRate: sr)
@@ -71,6 +81,20 @@ final class RhythmGridEstimatorTests: XCTestCase {
         XCTAssertEqual(estimate.bpm, 148, accuracy: 0.25)
         XCTAssertGreaterThan(estimate.score, 0.9)
         XCTAssertGreaterThan(estimate.margin, 0.3)
+    }
+
+    func test_eighth_note_pulse_resolves_fast_tempo_despite_timing_jitter() throws {
+        // A fast eighth-note pulse also fits a half-time sixteenth grid.
+        // Small timing errors must not favor the coarser half-time alias.
+        for bpm in [148.0, 174, 190] {
+            let interval = 30.0 / bpm
+            let onsetTimes: [Double] = (0..<64).map { index in
+                let jitter = sin(Double(index) * 1.7) * 0.003
+                return Double(index) * interval + jitter
+            }
+            let estimate = try XCTUnwrap(RhythmGridEstimator.estimate(onsetTimes: onsetTimes))
+            XCTAssertEqual(estimate.bpm, bpm, accuracy: 0.25)
+        }
     }
 
     func test_rejects_grid_when_regular_clicks_have_multiple_valid_tempos() {
