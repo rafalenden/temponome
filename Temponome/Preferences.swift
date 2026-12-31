@@ -2,6 +2,7 @@ import Foundation
 
 enum Preferences {
     private static let autoHideKey = "autoHideSeconds"
+    private static let audioSourceKey = "audioSource"
 
     static var autoHideSeconds: Int {
         get {
@@ -13,6 +14,15 @@ enum Preferences {
         }
         set {
             UserDefaults.standard.set(newValue, forKey: autoHideKey)
+        }
+    }
+
+    static var audioSource: AudioSource {
+        get {
+            UserDefaults.standard.string(forKey: audioSourceKey).flatMap(AudioSource.init) ?? .systemAudio
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: audioSourceKey)
         }
     }
 }

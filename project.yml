@@ -69,6 +69,7 @@ targets:
         NSMainNibFile: MainMenu
         NSPrincipalClass: NSApplication
         NSAudioCaptureUsageDescription: Temponome needs access to capture system audio to analyze tempo.
+        NSMicrophoneUsageDescription: Temponome listens through the microphone to analyze the tempo of music playing around you.
     entitlements:
       path: Temponome/Temponome.entitlements
       properties:

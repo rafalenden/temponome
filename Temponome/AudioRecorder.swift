@@ -86,21 +86,16 @@ private func ioproc(_ inDevice: AudioObjectID,
                     _ inClientData: UnsafeMutableRawPointer?) -> OSStatus {
     guard let opaque = inClientData else { return noErr }
     let recorder = Unmanaged<AudioRecorder>.fromOpaque(opaque).takeUnretainedValue()
-    // The mono Float32 tap format is validated before IO starts.
-    guard inInputData.pointee.mNumberBuffers == 1 else { return noErr }
-    let buffer = inInputData.pointee.mBuffers
-    guard buffer.mNumberChannels == 1,
-          let source = buffer.mData?.assumingMemoryBound(to: Float.self) else { return noErr }
-    let frames = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
-    guard frames > 0, recorder.pendingBuffers.wait(timeout: .now()) == .success else { return noErr }
-    let mono = Array(UnsafeBufferPointer(start: source, count: frames))
+    // The Float32 format is validated before IO starts.
+    let mono = AudioCapture.downmixToMono(UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData)))
+    guard !mono.isEmpty, recorder.pendingBuffers.wait(timeout: .now()) == .success else { return noErr }
     let callback = recorder.onInput
     let sampleRate = recorder.sampleRate
     let pending = recorder.pendingBuffers
     recorder.callbackQueue.async {
         defer { pending.signal() }
         mono.withUnsafeBufferPointer { samples in
-            callback(samples.baseAddress!, UInt32(frames), sampleRate)
+            callback(samples.baseAddress!, UInt32(samples.count), sampleRate)
         }
     }
     return noErr

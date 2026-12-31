@@ -1,4 +1,5 @@
 import XCTest
+import CoreAudio
 @testable import Temponome
 
 final class AudioCaptureTests: XCTestCase {
@@ -20,6 +21,25 @@ final class AudioCaptureTests: XCTestCase {
         monoIn.withUnsafeBufferPointer { ptr in
             let mono = AudioCapture.downmixInterleavedToMono(src: ptr.baseAddress!, channels: 1, frames: monoIn.count)
             XCTAssertEqual(mono, monoIn)
+        }
+    }
+
+    func test_downmix_averages_all_channels_across_streams() {
+        // A stereo stream, a disabled stream without data, then a mono stream.
+        var stereo: [Float] = [0.3, 0.6, -0.3, 0]
+        var single: [Float] = [0.9, -0.6]
+        let streams = AudioBufferList.allocate(maximumBuffers: 3)
+        defer { free(streams.unsafeMutablePointer) }
+        stereo.withUnsafeMutableBytes { stereoBytes in
+            single.withUnsafeMutableBytes { singleBytes in
+                streams[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(stereoBytes.count), mData: stereoBytes.baseAddress)
+                streams[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(singleBytes.count), mData: nil)
+                streams[2] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(singleBytes.count), mData: singleBytes.baseAddress)
+                let mono = AudioCapture.downmixToMono(streams)
+                XCTAssertEqual(mono.count, 2)
+                XCTAssertEqual(mono[0], 0.6, accuracy: 1e-6)
+                XCTAssertEqual(mono[1], -0.3, accuracy: 1e-6)
+            }
         }
     }
 }

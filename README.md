@@ -1,11 +1,12 @@
 # Temponome
 
-A macOS menu bar application that detects the BPM (beats per minute) of currently playing audio on your Mac.
+A macOS menu bar application that detects the BPM (beats per minute) of audio playing on your Mac, or of music around you through the microphone.
 
 ## Features
 
 - **Menu Bar Integration**: Lives in your status bar for easy access
-- **Real-time BPM Detection**: Analyzes system audio to detect tempo
+- **Selectable Audio Source**: Listens to system audio (default) or the microphone
+- **Real-time BPM Detection**: Analyzes the selected audio source to detect tempo
   - Typical detection completes in ~5–8 seconds after several tempo estimates agree and the audio's rhythm supports them
   - Silence gating avoids false positives; keeps listening until music is present
   - Intros or breakdowns without a clear beat keep the app listening (up to ~20 s) instead of showing a guess
@@ -24,12 +25,14 @@ A macOS menu bar application that detects the BPM (beats per minute) of currentl
 4. The icon will animate while detecting
 5. Once detected, the BPM number will be displayed
 6. Click again to detect a new BPM. The value auto-hides after a configurable delay (default 10s). Right‑click the icon to change auto-hide to Never/10s/30s/60s.
+7. To choose what to measure, right‑click the icon and pick **Audio Source** → **System Audio** or **Microphone**. The choice is remembered; changing it while detecting restarts detection with the new source. The microphone option uses the input device selected in System Settings → Sound.
 
 ## Requirements
 
 - App deployment target: macOS 14.4
 - Apple silicon (arm64). Intel builds are not supported by the bundled aubio library.
-- Audio Capture permission (NSAudioCaptureUsageDescription)
+- Audio Capture permission (NSAudioCaptureUsageDescription) for system audio
+- Microphone permission (NSMicrophoneUsageDescription), requested only when detecting from the microphone
 - Xcode 15.3 or later for building (includes the macOS 14.4 SDK; see [Apple’s release notes](https://developer.apple.com/documentation/xcode-release-notes/xcode-15_3-release-notes))
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) for generating the project (`brew install xcodegen`)
 
@@ -46,7 +49,7 @@ Option B — Xcode:
 
 1. Run `make generate`, then open `Temponome.xcodeproj` in Xcode
 2. Build and run the project
-3. On first run, grant Audio Capture permission when prompted (used for system audio capture via Core Audio Taps).
+3. On first run, grant Audio Capture permission when prompted (used for system audio capture via Core Audio Taps). Microphone permission is requested the first time you detect from the microphone.
 
 ### Xcode Cloud
 
@@ -74,8 +77,9 @@ scheme for the Archive action.
 
 - **AppDelegate**: Main application setup
 - **StatusBarController**: Manages the menu bar item and UI states
-- **AudioCapture**: Captures system audio output using Core Audio Taps (macOS 14.4+). Requires only `NSAudioCaptureUsageDescription` — no screen recording permission.
-- **AudioRecorder (Swift)**: Low‑level CoreAudio IO proc driver that forwards mono Float32 buffers to Swift without Objective‑C.
+- **AudioSource**: The selectable sources, persisted in `Preferences`
+- **AudioCapture**: Captures the selected source. System audio uses Core Audio Taps (macOS 14.4+) and requires only `NSAudioCaptureUsageDescription` — no screen recording permission. The microphone reads the default input device directly.
+- **AudioRecorder (Swift)**: Low‑level CoreAudio IO proc driver that downmixes input to mono Float32 buffers and forwards them to Swift without Objective‑C.
 - **BPMDetector**: Processes audio data and detects beats per minute
 
 The app is designed to be lightweight and non-intrusive, running only when actively detecting BPM.

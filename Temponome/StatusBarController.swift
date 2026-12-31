@@ -60,6 +60,8 @@ class StatusBarController: NSObject {
     private var audioCapture: AudioCapture?
     private var bpmDetector: BPMDetector?
     private var menu: NSMenu?
+    let audioSourceMenu = NSMenu() // Exposed for tests.
+    private let autoHideMenu = NSMenu()
     private var state: AppState = .idle {
         didSet {
             updateStatusItem()
@@ -116,8 +118,17 @@ class StatusBarController: NSObject {
     private func setupMenu() {
         menu = NSMenu()
 
+        // Audio source submenu
+        let audioSourceItem = NSMenuItem(title: "Audio Source", action: nil, keyEquivalent: "")
+        audioSourceItem.submenu = audioSourceMenu
+        for source in AudioSource.allCases {
+            let item = NSMenuItem(title: source.title, action: #selector(setAudioSourcePreference(_:)), keyEquivalent: "")
+            item.representedObject = source
+            item.target = self
+            audioSourceMenu.addItem(item)
+        }
+
         // Auto-hide submenu
-        let autoHideMenu = NSMenu()
         let autoHideItem = NSMenuItem(title: "Auto-hide Result", action: nil, keyEquivalent: "")
         autoHideItem.submenu = autoHideMenu
 
@@ -139,10 +150,12 @@ class StatusBarController: NSObject {
         let quitItem = NSMenuItem(title: "Quit Temponome", action: #selector(quitApplication), keyEquivalent: "q")
         quitItem.target = self
 
+        menu?.addItem(audioSourceItem)
         menu?.addItem(autoHideItem)
         menu?.addItem(sep)
         menu?.addItem(quitItem)
 
+        updateAudioSourceMenuChecks()
         updateAutoHideMenuChecks()
     }
 
@@ -187,7 +200,7 @@ class StatusBarController: NSObject {
         audioCapture?.stopCapture()
         let detector = BPMDetector()
         detector.delegate = self
-        let capture = AudioCapture { [weak detector] buffer in
+        let capture = AudioCapture(source: Preferences.audioSource) { [weak detector] buffer in
             detector?.processAudioBuffer(buffer)
         }
         capture.delegate = self
@@ -233,8 +246,9 @@ class StatusBarController: NSObject {
                 self.statusItem?.length = self.fixedIconWidth
                 button.attributedTitle = NSAttributedString()
                 self.animateDetecting()
-                button.toolTip = "Temponome - Detecting BPM... Click to stop"
-                button.setAccessibilityLabel("Temponome - Detecting BPM")
+                let source = Preferences.audioSource.title
+                button.toolTip = "Temponome - Detecting BPM from \(source)... Click to stop"
+                button.setAccessibilityLabel("Temponome - Detecting BPM from \(source)")
             case .displaying(let bpm, let confidence):
                 self.statusItem?.length = NSStatusItem.variableLength
                 button.image = nil
@@ -273,8 +287,11 @@ class StatusBarController: NSObject {
     }
 
     private var detectingAnimationAngle: CGFloat = 0
+    private var detectingAnimationItem: DispatchWorkItem?
 
     private func animateDetecting() {
+        // Restarting while detecting must replace the running animation, not add a second one.
+        detectingAnimationItem?.cancel()
         guard case .detecting = state else { return }
         guard let button = statusItem?.button else { return }
 
@@ -286,9 +303,9 @@ class StatusBarController: NSObject {
         }
         detectingAnimationAngle += 30
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            self.animateDetecting()
-        }
+        let nextFrame = DispatchWorkItem { [weak self] in self?.animateDetecting() }
+        detectingAnimationItem = nextFrame
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: nextFrame)
     }
 
     private func rotateImage(_ image: NSImage, byDegrees degrees: CGFloat) -> NSImage {
@@ -323,7 +340,8 @@ extension StatusBarController: AudioCaptureDelegate {
             
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self = self else { return }
-                if case .detecting = self.state {
+                // Switching the audio source may already have started a new session.
+                if case .detecting = self.state, self.audioCapture == nil {
                     self.startDetection()
                 }
             }
@@ -335,7 +353,10 @@ extension StatusBarController: AudioCaptureDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self, case .idle = self.state else { return }
             self.statusItem?.button?.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Temponome Error")
-            self.statusItem?.button?.toolTip = "\(error.localizedDescription) Check System Audio permission in Privacy & Security, then click to retry."
+            let hint = (error as? AudioCaptureError) == .noInputDevice
+                ? "Connect a microphone"
+                : "Check \(capture.source.title) permission in Privacy & Security"
+            self.statusItem?.button?.toolTip = "\(error.localizedDescription) \(hint), then click to retry."
         }
     }
 }
@@ -368,6 +389,23 @@ extension StatusBarController: BPMDetectorDelegate {
 
 // MARK: - Preferences integration
 extension StatusBarController {
+    @objc private func setAudioSourcePreference(_ sender: NSMenuItem) {
+        guard let source = sender.representedObject as? AudioSource, source != Preferences.audioSource else { return }
+        Preferences.audioSource = source
+        updateAudioSourceMenuChecks()
+        // A running session is listening to the wrong source; start over with the new one.
+        if case .detecting = state {
+            permissionRetryCount = 0
+            startDetection()
+        }
+    }
+
+    private func updateAudioSourceMenuChecks() {
+        for item in audioSourceMenu.items {
+            item.state = (item.representedObject as? AudioSource) == Preferences.audioSource ? .on : .off
+        }
+    }
+
     @objc private func setAutoHidePreference(_ sender: NSMenuItem) {
         let seconds = sender.tag
         Preferences.autoHideSeconds = seconds
@@ -375,9 +413,8 @@ extension StatusBarController {
     }
 
     private func updateAutoHideMenuChecks() {
-        guard let submenu = menu?.item(at: 0)?.submenu else { return }
         let seconds = Preferences.autoHideSeconds
-        for item in submenu.items {
+        for item in autoHideMenu.items {
             item.state = (item.tag == seconds) ? .on : .off
         }
     }
